@@ -21,9 +21,11 @@ Usage of ./naiveswitcher:
   -l string
     	监听端口 (default "0.0.0.0:1080")
   -r string
-    	DNS 解析器 IP (default "8.8.4.4:53")
+    	DNS 解析器 IP (default "1.0.0.1:53")
   -s string
     	订阅链接 URL (default "https://example.com/sublink")
+  -u string
+    	自更新使用的 GitHub 仓库 (default "ghostGPT/naiveswitcher")
   -v	显示版本
   -w string
     	Web 控制台端口 (default "0.0.0.0:1081")
@@ -38,7 +40,13 @@ Usage of ./naiveswitcher:
 - 定时测速时，如果当前节点探测成功，只有候选节点至少快 20% 且快 50 毫秒才切换；当前节点探测失败或已不在订阅中时可以直接选择候选节点。
 - UDP 建立代理隧道失败参与同一故障统计；UDP 空闲超时、目标端错误和用户关闭关联不计入。
 
-当前仍沿用 TCP 特定响应识别和节点 `/1Mb.dat` 测速，尚未增加经过实际代理链路的主动健康探测。
+测速经由每个节点的真实代理链路进行：带账号凭据向节点发起 CONNECT，再请求 `https://www.gstatic.com/generate_204`，只有返回 204 才算可用，耗时即为该节点的测速结果。账号在某节点不可用、额度耗尽或节点只剩伪装站时都会判为失败。
+
+### NaiveProxy 版本
+
+naiveproxy 不再自动更新，避免自动装上与节点不兼容的版本。程序启动时、每个自动切换周期以及点“检查更新”时会查询 GitHub 最新版本，有新版时控制台在 Naive 版本旁提示，并提供“更新”按钮（`POST /api/naive-update`）。
+
+点更新后会下载新版并在当前节点上重启 naive，现有连接会短暂中断；新版启动失败时自动换回原版本。更新成功后保留上一个版本的文件，如果新版能启动但无法使用，删除新版文件并重启 naiveswitcher 即可回到旧版（程序启动时选用版本号最高的文件）。更早的版本会被清理。
 
 ### UDP-over-Naive
 
@@ -98,16 +106,19 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
 }
 ```
 
+控制台不需要登录，供内网查看和操作，因此接口不返回节点的用户名、密码和完整域名：节点只显示首段主机名加打码后的域名，切换时用不透明的 `id` 指定；日志中的凭据、节点域名和订阅链接同样会被打码。所有 POST 接口要求 `Content-Type: application/json`，以阻止其他网站借浏览器跨站提交。
+
 **GET** `/api/status` - 获取当前系统状态
 ```json
 {
-  "current_server": "https://...",
+  "current_server": "gia.e***.com",
+  "current_server_id": "3f9a0c1d2e4b",
   "error_count": 0,
   "down_stats": {...},
   "naive_version": "v131.0.6778.86-1",
   "switcher_version": "888.888.888",
   "auto_switch_paused": false,
-  "available_servers": [...],
+  "available_servers": [{"id": "3f9a0c1d2e4b", "name": "gia.e***.com"}],
   "uptime": "1h 23m 45s",
   "start_time": 1234567890
 }
@@ -118,8 +129,8 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
 // 请求体：
 {
   "type": "auto|avoid|select",
-  "target_server": "https://...",  // 当 type="select" 时使用
-  "avoid_server": "https://..."    // 当 type="avoid" 时使用
+  "target_id": "...",  // 当 type="select" 时使用，取自 available_servers[].id
+  "avoid_id": "..."    // 当 type="avoid" 时使用，必须是 current_server_id
 }
 ```
 
@@ -131,6 +142,6 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
 }
 ```
 
-**POST** `/api/update` - 触发更新检查
+**POST** `/api/update` - 触发更新检查。naiveswitcher 本身会自动更新；naiveproxy 只检查新版本，不会自动下载或替换。
 
 **GET** `/api/logs` - 获取系统日志（纯文本）

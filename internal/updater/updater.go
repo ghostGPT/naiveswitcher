@@ -2,7 +2,6 @@ package updater
 
 import (
 	"context"
-	"os"
 	"sync/atomic"
 	"time"
 
@@ -14,7 +13,6 @@ import (
 	"naiveswitcher/pkg/common"
 	"naiveswitcher/pkg/github"
 	"naiveswitcher/pkg/log"
-	"naiveswitcher/pkg/naive"
 )
 
 // Updater 处理更新检查
@@ -40,89 +38,24 @@ func Updater(state *types.GlobalState, config *config.Config, gracefulShutdown c
 			default:
 			}
 
+			// Only report new releases: an automatic upgrade could install a
+			// naiveproxy build that does not work with the nodes.
 			log.DebugF("Checking for naive update\n")
-			ctx, cancel := context.WithTimeout(context.Background(), (time.Duration(config.AutoSwitchDuration/2))*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 
-			latestNaiveVersion, err := github.GitHubCheckGetLatestRelease(ctx, "klzgrad", "naiveproxy", common.GetNaive())
+			latest, err := github.GitHubCheckGetLatestRelease(ctx, "klzgrad", "naiveproxy", common.GetNaive())
 			if err != nil {
 				log.DebugF("Error getting latest remote naive version: %v\n", err)
 				return
 			}
-			if latestNaiveVersion == nil {
+			if latest == nil {
+				state.SetNaiveUpdate("", "")
 				log.DebugF("No new version\n")
 				return
 			}
-
-			newNaive, err := github.GitHubDownloadAsset(ctx, *latestNaiveVersion)
-			if err != nil {
-				log.DebugF("Error downloading asset: %v\n", err)
-				return
-			}
-
-			// 原子性地停止旧进程、更新二进制文件并启动新进程
-			state.NaiveCmdLock.Lock()
-			defer state.NaiveCmdLock.Unlock()
-
-			// 1. 停止当前进程
-			if state.NaiveCmd != nil {
-				// 先取消 context
-				if state.NaiveCmdCancel != nil {
-					state.NaiveCmdCancel()
-					state.NaiveCmdCancel = nil
-				}
-				// 使用 KillProcessGroup 终止进程
-				if state.NaiveCmd.Process != nil {
-					pid := state.NaiveCmd.Process.Pid
-					naive.KillProcessGroup(state, pid)
-				}
-				state.NaiveCmd = nil
-			}
-
-			// 保留旧二进制文件，以便新版本启动失败时回退
-			oldNaive := common.GetNaive()
-			common.SetNaive(newNaive)
-
-			// 3. 启动新进程（检查是否正在关闭）
-			select {
-			case <-state.AppContext.Done():
-				log.DebugF("Application is shutting down, skipping naive restart after update\n")
-				return
-			default:
-			}
-
-			state.NaiveCmd, state.NaiveCmdCancel, err = naive.NaiveCmd(state, state.CurrentServer())
-			if err != nil {
-				log.DebugF("Error creating naive command after update: %v\n", err)
-				common.SetNaive(oldNaive)
-				return
-			}
-			if err := naive.StartProcess(state); err != nil {
-				log.DebugF("Error starting naive after update: %v\n", err)
-				// 如果启动失败，取消 context 释放资源
-				if state.NaiveCmdCancel != nil {
-					state.NaiveCmdCancel()
-					state.NaiveCmdCancel = nil
-				}
-				state.NaiveCmd = nil
-				common.SetNaive(oldNaive)
-				state.NaiveCmd, state.NaiveCmdCancel, err = naive.NaiveCmd(state, state.CurrentServer())
-				if err == nil {
-					if err = naive.StartProcess(state); err != nil {
-						state.NaiveCmdCancel()
-						state.NaiveCmdCancel = nil
-						state.NaiveCmd = nil
-					}
-				}
-				if err != nil {
-					log.DebugF("Error restoring previous naive: %v\n", err)
-				}
-				return
-			}
-			if oldNaive != newNaive {
-				os.Remove(common.BasePath + "/" + oldNaive)
-			}
-			log.DebugF("Updated to %s (PID: %d)\n", common.GetNaive(), state.NaiveCmd.Process.Pid)
+			state.SetNaiveUpdate(latest.Tag, latest.URL)
+			log.DebugF("Naive %s is available; not updating automatically\n", latest.Tag)
 		}()
 
 		go func() {

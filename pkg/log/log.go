@@ -7,10 +7,12 @@ import (
 	"time"
 
 	"naiveswitcher/pkg/common"
+	"naiveswitcher/pkg/redact"
 )
 
 var (
 	logIndex   = 0
+	logWrapped bool
 	logRWMutex = new(sync.RWMutex)
 	logCache   [10000]string
 )
@@ -24,19 +26,24 @@ func DebugF(format string, args ...interface{}) {
 	defer logRWMutex.Unlock()
 	if logIndex == len(logCache) {
 		logIndex = 0
+		logWrapped = true
 	}
-	logCache[logIndex] = fmt.Sprintf(format, args...)
+	// The web console exposes logs on the LAN; never keep node secrets here.
+	logCache[logIndex] = redact.Text(fmt.Sprintf(format, args...))
 	logIndex++
 }
 
 func WriteLog(w io.Writer) error {
 	logRWMutex.RLock()
 	defer logRWMutex.RUnlock()
-	for i := 0; i < len(logCache); i++ {
-		if logCache[i] == "" {
-			break
+	// Oldest first: after wrapping, the oldest entry is at logIndex.
+	if logWrapped {
+		for _, line := range logCache[logIndex:] {
+			fmt.Fprintln(w, line)
 		}
-		fmt.Fprintln(w, logCache[i])
+	}
+	for _, line := range logCache[:logIndex] {
+		fmt.Fprintln(w, line)
 	}
 	return nil
 }

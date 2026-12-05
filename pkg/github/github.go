@@ -17,25 +17,48 @@ import (
 	"naiveswitcher/pkg/naive"
 )
 
-func GitHubCheckGetLatestRelease(ctx context.Context, owner string, repo string, currentVersion string) (*string, error) {
-	client := github.NewClient(nil)
-	releases, _, err := client.Repositories.GetLatestRelease(ctx, owner, repo)
+// newClient is replaceable so tests can serve releases locally.
+var newClient = func() *github.Client { return github.NewClient(nil) }
+
+// NaiveRelease is a newer naiveproxy release than the local binary.
+type NaiveRelease struct {
+	Tag      string
+	URL      string // release page
+	AssetURL string // archive matching the local binary's platform; may be empty
+}
+
+// GitHubCheckGetLatestRelease returns nil when currentVersion (the local
+// binary name) already contains the latest release tag.
+func GitHubCheckGetLatestRelease(ctx context.Context, owner string, repo string, currentVersion string) (*NaiveRelease, error) {
+	client := newClient()
+	release, _, err := client.Repositories.GetLatestRelease(ctx, owner, repo)
 	if err != nil {
 		return nil, err
 	}
-	if strings.Contains(currentVersion, *releases.TagName) {
+	tag := release.GetTagName()
+	if tag == "" {
+		return nil, errors.New("latest release has no tag")
+	}
+	if strings.Contains(currentVersion, tag) {
 		return nil, nil
 	}
-	currentVersionSuffix, err := naive.GetNaiveOsArchSuffix(currentVersion)
-	if err != nil {
-		return nil, err
-	}
-	for _, asset := range releases.Assets {
-		if strings.HasPrefix(*asset.Name, "naiveproxy") && strings.Contains(*asset.Name, currentVersionSuffix) {
-			return asset.BrowserDownloadURL, nil
+	latest := &NaiveRelease{Tag: tag, URL: release.GetHTMLURL()}
+	if suffix, err := naive.GetNaiveOsArchSuffix(currentVersion); err == nil {
+		// Prefer the identical platform name: "openwrt-aarch64_generic" is
+		// also a substring of the "-static" package.
+		exact := "naiveproxy-" + tag + "-" + suffix + ".tar.xz"
+		for _, asset := range release.Assets {
+			name := asset.GetName()
+			if name == exact {
+				latest.AssetURL = asset.GetBrowserDownloadURL()
+				break
+			}
+			if latest.AssetURL == "" && strings.HasPrefix(name, "naiveproxy") && strings.Contains(name, suffix) {
+				latest.AssetURL = asset.GetBrowserDownloadURL()
+			}
 		}
 	}
-	return nil, errors.New("no asset found")
+	return latest, nil
 }
 
 func GitHubDownloadAsset(ctx context.Context, url string) (string, error) {

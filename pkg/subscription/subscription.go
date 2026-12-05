@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"naiveswitcher/pkg/log"
+	"naiveswitcher/pkg/redact"
 	"naiveswitcher/util"
 )
 
@@ -62,8 +64,57 @@ func Subscription(subscribeURL string) ([]string, error) {
 	if limited.N == 0 {
 		return nil, fmt.Errorf("subscription exceeds %d bytes", maxSubscriptionBytes)
 	}
+	// Register before any probe can log these hosts.
+	redact.Register(hostUrls...)
 
 	return hostUrls, nil
+}
+
+// ProbeTarget answers 204 to the request tunnelled through each node.
+var ProbeTarget = "https://www.gstatic.com/generate_204"
+
+// probeTransport is replaceable so tests can trust local certificates.
+var probeTransport = func() *http.Transport {
+	return http.DefaultTransport.(*http.Transport).Clone()
+}
+
+// ProbeNode measures the real proxy path: TLS to the node, an authenticated
+// CONNECT, and a small HTTPS request through it. Fetching a path from the node
+// directly only reaches its probe-resistance cover site, which says nothing
+// about whether this account can proxy through the node.
+var ProbeNode = func(ctx context.Context, node *url.URL) error {
+	transport := probeTransport()
+	transport.Proxy = http.ProxyURL(node)
+	transport.DisableKeepAlives = true
+	// Go speaks HTTP/1.1 CONNECT; never negotiate h2 with the node.
+	transport.ForceAttemptHTTP2 = false
+	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	tlsConfig := transport.TLSClientConfig
+	if tlsConfig == nil {
+		tlsConfig = &tls.Config{}
+	}
+	tlsConfig = tlsConfig.Clone()
+	tlsConfig.NextProtos = []string{"http/1.1"}
+	transport.TLSClientConfig = tlsConfig
+	defer transport.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ProbeTarget, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("probe through node returned status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func Fastest(hostUrls []string, serverPriority map[string]int, deadServer string) (string, error) {
@@ -99,7 +150,8 @@ func fastest(hostUrls []string, serverPriority map[string]int, deadServer, curre
 		elapsed time.Duration
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// A tunnelled request costs a few more round trips than a direct fetch.
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
 	results := make(chan result, len(ipHostMap)+1)
@@ -146,27 +198,7 @@ func fastest(hostUrls []string, serverPriority map[string]int, deadServer, curre
 			}
 
 			aliveHosts.Store(proxyUrl.Hostname(), struct{}{})
-
-			req, err := http.NewRequest("GET", fmt.Sprintf("%s://%s/1Mb.dat", proxyUrl.Scheme, proxyUrl.Host), nil)
-			if err != nil {
-				finalError = err
-				return
-			}
-			req = req.WithContext(ctx)
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				finalError = err
-				return
-			}
-			defer resp.Body.Close()
-
-			probe := make([]byte, 1024)
-			n, err := io.ReadFull(resp.Body, probe)
-			if err != nil {
-				finalError = fmt.Errorf("invalid response, status code: %d, body: %s: %w", resp.StatusCode, string(probe[:n]), err)
-				return
-			}
+			finalError = ProbeNode(ctx, proxyUrl)
 		}(u)
 	}
 

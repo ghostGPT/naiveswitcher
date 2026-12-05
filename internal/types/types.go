@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+
+	"naiveswitcher/pkg/redact"
 )
 
 type PersistedState struct {
@@ -81,6 +83,54 @@ type GlobalState struct {
 	Switching               int32           // 切换中标志，使用 atomic 操作
 	Checking                int32           // 更新检查中标志，使用 atomic 操作
 	health                  healthState
+	naiveUpdate             naiveUpdateState
+}
+
+type naiveUpdateState struct {
+	mu       sync.Mutex
+	tag      string
+	url      string
+	updating bool
+	lastErr  string
+}
+
+// BeginNaiveUpgrade allows one manual upgrade at a time.
+func (s *GlobalState) BeginNaiveUpgrade() bool {
+	s.naiveUpdate.mu.Lock()
+	defer s.naiveUpdate.mu.Unlock()
+	if s.naiveUpdate.updating {
+		return false
+	}
+	s.naiveUpdate.updating, s.naiveUpdate.lastErr = true, ""
+	return true
+}
+
+func (s *GlobalState) FinishNaiveUpgrade(err error) {
+	s.naiveUpdate.mu.Lock()
+	defer s.naiveUpdate.mu.Unlock()
+	s.naiveUpdate.updating = false
+	if err != nil {
+		s.naiveUpdate.lastErr = err.Error()
+	}
+}
+
+func (s *GlobalState) NaiveUpgradeStatus() (updating bool, lastErr string) {
+	s.naiveUpdate.mu.Lock()
+	defer s.naiveUpdate.mu.Unlock()
+	return s.naiveUpdate.updating, s.naiveUpdate.lastErr
+}
+
+// SetNaiveUpdate records the newest naiveproxy release; an empty tag clears it.
+func (s *GlobalState) SetNaiveUpdate(tag, url string) {
+	s.naiveUpdate.mu.Lock()
+	s.naiveUpdate.tag, s.naiveUpdate.url = tag, url
+	s.naiveUpdate.mu.Unlock()
+}
+
+func (s *GlobalState) NaiveUpdate() (tag, url string) {
+	s.naiveUpdate.mu.Lock()
+	defer s.naiveUpdate.mu.Unlock()
+	return s.naiveUpdate.tag, s.naiveUpdate.url
 }
 
 func (s *GlobalState) Servers() (string, []string) {
@@ -96,12 +146,14 @@ func (s *GlobalState) CurrentServer() string {
 }
 
 func (s *GlobalState) SetCurrentServer(server string) {
+	redact.Register(server)
 	s.ServersMutex.Lock()
 	s.FastestUrl = server
 	s.ServersMutex.Unlock()
 }
 
 func (s *GlobalState) SetServers(servers []string) {
+	redact.Register(servers...)
 	s.ServersMutex.Lock()
 	s.HostUrls = append([]string(nil), servers...)
 	s.ServersMutex.Unlock()

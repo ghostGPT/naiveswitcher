@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"naiveswitcher/internal/config"
 	"naiveswitcher/internal/types"
 	"naiveswitcher/pkg/common"
+	"naiveswitcher/pkg/subscription"
 )
 
 func TestHandleSwitchKeepsServersWhenProbesFail(t *testing.T) {
@@ -44,6 +46,9 @@ func TestSwitcherRefreshesServersWhenCurrentRemainsBest(t *testing.T) {
 	previousClient := http.DefaultClient
 	http.DefaultClient = server.Client()
 	defer func() { http.DefaultClient = previousClient }()
+	previousProbe := subscription.ProbeNode
+	subscription.ProbeNode = func(context.Context, *url.URL) error { return nil }
+	defer func() { subscription.ProbeNode = previousProbe }()
 
 	state := &types.GlobalState{AppContext: context.Background(), ServerDownPriority: make(map[string]int)}
 	state.NaiveCmd = &exec.Cmd{} // The existing process is still alive.

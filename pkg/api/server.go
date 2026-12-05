@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"math/rand"
+	"mime"
 	"net/http"
 	"runtime"
 	"runtime/metrics"
@@ -17,8 +19,10 @@ import (
 
 	"naiveswitcher/internal/config"
 	"naiveswitcher/internal/types"
+	"naiveswitcher/internal/updater"
 	"naiveswitcher/pkg/common"
 	"naiveswitcher/pkg/log"
+	"naiveswitcher/pkg/redact"
 	"naiveswitcher/pkg/subscription"
 	"naiveswitcher/util"
 )
@@ -47,6 +51,10 @@ func ServeWeb(state *types.GlobalState, config *config.Config, doSwitch chan<- t
 
 	http.HandleFunc("/api/update", func(w http.ResponseWriter, r *http.Request) {
 		handleUpdateAPI(doCheckUpdate, w, r)
+	})
+
+	http.HandleFunc("/api/naive-update", func(w http.ResponseWriter, r *http.Request) {
+		handleNaiveUpdateAPI(state, w, r, updater.UpgradeNaive)
 	})
 
 	// 保留原有的 /s 和 /p 端点
@@ -82,7 +90,7 @@ func handleSubscription(state *types.GlobalState, config *config.Config, w http.
 	hostIps := util.BatchLookupURLsIP(servers)
 
 	for host, ips := range hostIps {
-		w.Write([]byte(fmt.Sprintf("%s: %+v\n", host, ips.IPs)))
+		w.Write([]byte(fmt.Sprintf("%s: %+v\n", redact.Host(host), ips.IPs)))
 	}
 
 	w.Write([]byte("\n\n\n"))
@@ -118,7 +126,7 @@ func handlePing(state *types.GlobalState, w http.ResponseWriter, _ *http.Request
 				avg = p.Statistics().AvgRtt
 			}
 			sbMutex.Lock()
-			sb.WriteString(fmt.Sprintf("%s, avg: %v, err: %v\n", host, avg, pingErr))
+			sb.WriteString(redact.Text(fmt.Sprintf("%s, avg: %v, err: %v\n", redact.Host(host), avg, pingErr)))
 			sbMutex.Unlock()
 		}(host)
 	}
@@ -134,11 +142,14 @@ func handleSwitchAPI(state *types.GlobalState, w http.ResponseWriter, r *http.Re
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !requireJSON(w, r) {
+		return
+	}
 
 	var req struct {
-		Type         string `json:"type"`          // "auto", "avoid", "select"
-		TargetServer string `json:"target_server"` // for "select" type
-		AvoidServer  string `json:"avoid_server"`  // for "avoid" type
+		Type     string `json:"type"`      // "auto", "avoid", "select"
+		TargetID string `json:"target_id"` // for "select" type
+		AvoidID  string `json:"avoid_id"`  // for "avoid" type
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -146,23 +157,23 @@ func handleSwitchAPI(state *types.GlobalState, w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	switchReq := types.SwitchRequest{
-		Type:         req.Type,
-		TargetServer: req.TargetServer,
-		AvoidServer:  req.AvoidServer,
-	}
+	switchReq := types.SwitchRequest{Type: req.Type}
 	switch req.Type {
 	case "auto":
 	case "avoid":
-		if req.AvoidServer == "" {
+		current := state.CurrentServer()
+		if req.AvoidID == "" || current == "" || redact.ServerID(current) != req.AvoidID {
 			writeJSONError(w, "Invalid avoid server", http.StatusBadRequest)
 			return
 		}
+		switchReq.AvoidServer = current
 	case "select":
-		if req.TargetServer == "" || !state.HasServer(req.TargetServer) {
+		target := findServer(state, req.TargetID)
+		if target == "" {
 			writeJSONError(w, "Invalid target server", http.StatusBadRequest)
 			return
 		}
+		switchReq.TargetServer = target
 	default:
 		writeJSONError(w, "Invalid switch type", http.StatusBadRequest)
 		return
@@ -206,8 +217,8 @@ func handleStatusAPI(state *types.GlobalState, config *config.Config, w http.Res
 	// 复制 ServerDownPriority map 需要加锁
 	state.ServerDownPriorityMutex.RLock()
 	downStatsCopy := make(map[string]int, len(state.ServerDownPriority))
-	for k, v := range state.ServerDownPriority {
-		downStatsCopy[k] = v
+	for host, v := range state.ServerDownPriority {
+		downStatsCopy[redact.Host(host)] += v
 	}
 	state.ServerDownPriorityMutex.RUnlock()
 
@@ -221,19 +232,34 @@ func handleStatusAPI(state *types.GlobalState, config *config.Config, w http.Res
 	memoryAlloc := memorySamples[1].Value.Uint64()
 
 	current, servers := state.Servers()
+	available := make([]serverView, 0, len(servers))
+	for _, server := range servers {
+		available = append(available, newServerView(server))
+	}
+	currentID := ""
+	if current != "" {
+		currentID = redact.ServerID(current)
+	}
+	naiveLatest, naiveReleaseURL := state.NaiveUpdate()
+	naiveUpdating, naiveUpdateErr := state.NaiveUpgradeStatus()
 	data := map[string]interface{}{
-		"current_server":     current,
-		"error_count":        state.RecentFailureCount(time.Now()),
-		"down_stats":         downStatsCopy,
-		"naive_version":      common.GetNaive(),
-		"switcher_version":   config.Version,
-		"auto_switch_paused": paused,
-		"available_servers":  servers,
-		"uptime":             uptime,
-		"start_time":         state.StartTime,
-		"goroutine_count":    runtime.NumGoroutine(),
-		"memory_usage_mb":    fmt.Sprintf("%.2f", float64(memoryTotal)/1024/1024),
-		"memory_alloc_mb":    fmt.Sprintf("%.2f", float64(memoryAlloc)/1024/1024),
+		"naive_latest_version": naiveLatest,
+		"naive_release_url":    naiveReleaseURL,
+		"naive_updating":       naiveUpdating,
+		"naive_update_error":   redact.Text(naiveUpdateErr),
+		"current_server":       redact.Server(current),
+		"current_server_id":    currentID,
+		"error_count":          state.RecentFailureCount(time.Now()),
+		"down_stats":           downStatsCopy,
+		"naive_version":        common.GetNaive(),
+		"switcher_version":     config.Version,
+		"auto_switch_paused":   paused,
+		"available_servers":    available,
+		"uptime":               uptime,
+		"start_time":           state.StartTime,
+		"goroutine_count":      runtime.NumGoroutine(),
+		"memory_usage_mb":      fmt.Sprintf("%.2f", float64(memoryTotal)/1024/1024),
+		"memory_alloc_mb":      fmt.Sprintf("%.2f", float64(memoryAlloc)/1024/1024),
 	}
 
 	writeJSONSuccess(w, data)
@@ -254,6 +280,9 @@ func handleLogsAPI(w http.ResponseWriter, r *http.Request) {
 func handleAutoSwitchAPI(state *types.GlobalState, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireJSON(w, r) {
 		return
 	}
 
@@ -304,6 +333,9 @@ func handleUpdateAPI(doCheckUpdate chan<- struct{}, w http.ResponseWriter, r *ht
 		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !requireJSON(w, r) {
+		return
+	}
 
 	doCheckUpdate <- struct{}{}
 
@@ -312,7 +344,74 @@ func handleUpdateAPI(doCheckUpdate chan<- struct{}, w http.ResponseWriter, r *ht
 	})
 }
 
+// handleNaiveUpdateAPI starts a manual naiveproxy upgrade in the background;
+// the console follows progress through /api/status.
+func handleNaiveUpdateAPI(state *types.GlobalState, w http.ResponseWriter, r *http.Request, upgrade func(context.Context, *types.GlobalState) (string, error)) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	if !state.BeginNaiveUpgrade() {
+		writeJSONError(w, "Naive update already in progress", http.StatusConflict)
+		return
+	}
+	parent := state.AppContext
+	if parent == nil {
+		parent = context.Background()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
+		defer cancel()
+		tag, err := upgrade(ctx, state)
+		if err != nil {
+			log.DebugF("Naive update failed: %v\n", err)
+		} else {
+			log.DebugF("Naive updated to %s\n", tag)
+		}
+		state.FinishNaiveUpgrade(err)
+	}()
+	writeJSONSuccess(w, map[string]interface{}{"message": "Naive update started"})
+}
+
 // 辅助函数
+
+// serverView is all the console needs: node URLs carry account credentials
+// and the console is reachable from the LAN without authentication.
+type serverView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func newServerView(server string) serverView {
+	return serverView{ID: redact.ServerID(server), Name: redact.Server(server)}
+}
+
+func findServer(state *types.GlobalState, id string) string {
+	if id == "" {
+		return ""
+	}
+	_, servers := state.Servers()
+	for _, server := range servers {
+		if redact.ServerID(server) == id {
+			return server
+		}
+	}
+	return ""
+}
+
+// requireJSON blocks cross-site form and no-cors posts: browsers must send a
+// CORS preflight for application/json, which this server never approves.
+func requireJSON(w http.ResponseWriter, r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSONError(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	return true
+}
 
 // formatUptime 格式化运行时长
 func formatUptime(d time.Duration) string {

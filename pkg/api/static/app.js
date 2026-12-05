@@ -65,6 +65,23 @@ function render() {
     }
     setText('naive-version', nv);
 
+    var nu = document.getElementById('naive-update');
+    if (nu) {
+        var latest = d.naive_latest_version || '';
+        var updating = !!d.naive_updating;
+        nu.hidden = !latest && !updating;
+        var link = document.getElementById('naive-update-link');
+        link.textContent = latest ? '有新版 ' + latest : '';
+        if (latest && /^https:\/\/github\.com\//.test(d.naive_release_url || '')) link.href = d.naive_release_url;
+        else link.removeAttribute('href');
+        var btn = document.getElementById('naive-update-btn');
+        btn.disabled = updating;
+        btn.textContent = updating ? '更新中…' : '更新';
+        var ue = document.getElementById('naive-update-error');
+        ue.hidden = !d.naive_update_error;
+        ue.textContent = d.naive_update_error ? '更新失败：' + d.naive_update_error : '';
+    }
+
     var sv = d.switcher_version || '--';
     if (sv !== '--' && sv.charAt(0) !== 'v') sv = 'v' + sv;
     setText('switcher-version', sv);
@@ -83,18 +100,18 @@ function render() {
 
     var sel = document.getElementById('server-select');
     if (!sel) return;
-    var cur = d.current_server;
+    var cur = d.current_server_id;
     var svrs = d.available_servers || [];
     var prev = sel.value;
     sel.innerHTML = '<option value="">选择服务器…</option>';
     svrs.forEach(function(s) {
         var o = document.createElement('option');
-        o.value = s;
-        o.textContent = s + (s === cur ? ' ✓' : '');
-        if (s === cur) o.disabled = true;
+        o.value = s.id;
+        o.textContent = s.name + (s.id === cur ? ' ✓' : '');
+        if (s.id === cur) o.disabled = true;
         sel.appendChild(o);
     });
-    if (prev && svrs.indexOf(prev) !== -1) sel.value = prev;
+    if (prev && svrs.some(function(s) { return s.id === prev; })) sel.value = prev;
     syncBtn();
 }
 
@@ -106,7 +123,7 @@ function setText(id, v) {
 function syncBtn() {
     var sel = document.getElementById('server-select');
     var btn = document.getElementById('switch-btn');
-    btn.disabled = !sel.value || sel.value === currentData.current_server;
+    btn.disabled = !sel.value || sel.value === currentData.current_server_id;
 }
 
 function switchToBestServer() {
@@ -114,7 +131,7 @@ function switchToBestServer() {
     fetch('/api/switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'avoid', avoid_server: currentData.current_server })
+        body: JSON.stringify({ type: 'avoid', avoid_id: currentData.current_server_id })
     }).then(function(r) { return r.json(); }).then(function(res) {
         if (res.success) { toast('正在切换…', 'ok'); setTimeout(poll, 2000); }
         else toast(res.error || '失败', 'err');
@@ -143,6 +160,18 @@ function checkUpdates() {
     }).catch(function(e) { toast('出错：' + e.message, 'err'); });
 }
 
+function updateNaive() {
+    var v = currentData.naive_latest_version || '最新版';
+    if (!confirm('下载并切换到 naiveproxy ' + v + '？\n会短暂中断现有连接；新版启动失败会自动换回当前版本。')) return;
+    fetch('/api/naive-update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+    }).then(function(r) { return r.json(); }).then(function(res) {
+        if (res.success) { toast('开始更新 naiveproxy', 'info'); poll(); }
+        else toast(res.error || '失败', 'err');
+    }).catch(function(e) { toast('出错：' + e.message, 'err'); });
+}
+
 function viewLogs() {
     document.getElementById('logs-modal').classList.add('active');
     var el = document.getElementById('logs-content');
@@ -158,12 +187,13 @@ function closeLogsModal() {
 }
 
 function switchToSelectedServer() {
-    var s = document.getElementById('server-select').value;
-    if (!s || !confirm('切换到 ' + s + ' ？')) return;
+    var sel = document.getElementById('server-select');
+    var s = sel.value;
+    if (!s || !confirm('切换到 ' + sel.options[sel.selectedIndex].textContent + ' ？')) return;
     fetch('/api/switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'select', target_server: s })
+        body: JSON.stringify({ type: 'select', target_id: s })
     }).then(function(r) { return r.json(); }).then(function(res) {
         if (res.success) { toast('正在切换…', 'ok'); setTimeout(poll, 2000); }
         else toast(res.error || '失败', 'err');

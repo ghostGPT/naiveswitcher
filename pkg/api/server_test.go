@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,8 +12,15 @@ import (
 
 	"naiveswitcher/internal/config"
 	"naiveswitcher/internal/types"
+	"naiveswitcher/pkg/redact"
 	"naiveswitcher/pkg/switcher"
 )
+
+func jsonRequest(path, body string) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	return r
+}
 
 func TestSwitchAPIRejectsInvalidRequests(t *testing.T) {
 	for _, tc := range []struct {
@@ -21,13 +29,15 @@ func TestSwitchAPIRejectsInvalidRequests(t *testing.T) {
 	}{
 		{"unknown type", `{"type":"unknown"}`},
 		{"missing target", `{"type":"select"}`},
-		{"unknown target", `{"type":"select","target_server":"https://other.example"}`},
+		{"unknown target", `{"type":"select","target_id":"000000000000"}`},
+		{"raw URL target", `{"type":"select","target_id":"https://known.example"}`},
 		{"missing avoided server", `{"type":"avoid"}`},
+		{"avoid non-current server", `{"type":"avoid","avoid_id":"000000000000"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := &types.GlobalState{HostUrls: []string{"https://known.example"}}
 			requests := make(chan types.SwitchRequest, 1)
-			r := httptest.NewRequest(http.MethodPost, "/api/switch", strings.NewReader(tc.body))
+			r := jsonRequest("/api/switch", tc.body)
 			w := httptest.NewRecorder()
 			handleSwitchAPI(state, w, r, requests)
 			if w.Code != http.StatusBadRequest {
@@ -74,7 +84,7 @@ func TestSwitchAPIReportsSwitcherFailure(t *testing.T) {
 		switcher.Switcher(state, &config.Config{}, requests)
 		close(done)
 	}()
-	r := httptest.NewRequest(http.MethodPost, "/api/switch", strings.NewReader(`{"type":"select","target_server":"https://known.example"}`))
+	r := jsonRequest("/api/switch", `{"type":"select","target_id":"`+redact.ServerID("https://known.example")+`"}`)
 	w := httptest.NewRecorder()
 	handleSwitchAPI(state, w, r, requests)
 	close(requests)
@@ -91,10 +101,136 @@ func TestSwitchAPIReturnsExecutionError(t *testing.T) {
 		req := <-requests
 		req.Result <- context.Canceled
 	}()
-	r := httptest.NewRequest(http.MethodPost, "/api/switch", strings.NewReader(`{"type":"select","target_server":"https://known.example"}`))
+	r := jsonRequest("/api/switch", `{"type":"select","target_id":"`+redact.ServerID("https://known.example")+`"}`)
 	w := httptest.NewRecorder()
 	handleSwitchAPI(state, w, r, requests)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want 409; body = %s", w.Code, w.Body.String())
+	}
+}
+
+func TestStatusHidesNodeCredentialsAndDomains(t *testing.T) {
+	const node = "https://user:account-key@gia.edcshanghai.com:443"
+	state := &types.GlobalState{StartTime: time.Now().Unix(), ServerDownPriority: map[string]int{"gia.edcshanghai.com": 2}}
+	state.SetServers([]string{node, "https://u:p@ojp.wall.zgc.io"})
+	state.SetCurrentServer(node)
+	w := httptest.NewRecorder()
+	handleStatusAPI(state, &config.Config{}, w, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	body := w.Body.String()
+	for _, leaked := range []string{"account-key", "user:", "edcshanghai", "wall.zgc"} {
+		if strings.Contains(body, leaked) {
+			t.Fatalf("status leaked %q: %s", leaked, body)
+		}
+	}
+	for _, want := range []string{`"current_server":"gia.e***.com"`, `"current_server_id":"` + redact.ServerID(node) + `"`, `"name":"ojp.w***.z***.io"`, `"gia.e***.com":2`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("status missing %s: %s", want, body)
+		}
+	}
+}
+
+func TestSwitchAPIResolvesOpaqueIDs(t *testing.T) {
+	const current, target = "https://u:p@a.example", "https://u:p@b.example"
+	for _, tc := range []struct {
+		body      string
+		wantType  string
+		wantField func(types.SwitchRequest) string
+		want      string
+	}{
+		{`{"type":"select","target_id":"` + redact.ServerID(target) + `"}`, "select", func(r types.SwitchRequest) string { return r.TargetServer }, target},
+		{`{"type":"avoid","avoid_id":"` + redact.ServerID(current) + `"}`, "avoid", func(r types.SwitchRequest) string { return r.AvoidServer }, current},
+	} {
+		state := &types.GlobalState{}
+		state.SetServers([]string{current, target})
+		state.SetCurrentServer(current)
+		requests := make(chan types.SwitchRequest, 1)
+		go func() {
+			req := <-requests
+			if req.Type != tc.wantType || tc.wantField(req) != tc.want {
+				t.Errorf("queued %+v", req)
+			}
+			req.Result <- nil
+		}()
+		w := httptest.NewRecorder()
+		handleSwitchAPI(state, w, jsonRequest("/api/switch", tc.body), requests)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestStateChangingAPIsRejectCrossSiteSimpleRequests(t *testing.T) {
+	state := &types.GlobalState{}
+	requests := make(chan types.SwitchRequest, 1)
+	updates := make(chan struct{}, 1)
+	handlers := map[string]http.HandlerFunc{
+		"/api/switch":      func(w http.ResponseWriter, r *http.Request) { handleSwitchAPI(state, w, r, requests) },
+		"/api/auto-switch": func(w http.ResponseWriter, r *http.Request) { handleAutoSwitchAPI(state, w, r) },
+		"/api/update":      func(w http.ResponseWriter, r *http.Request) { handleUpdateAPI(updates, w, r) },
+	}
+	for path, handler := range handlers {
+		for _, contentType := range []string{"", "text/plain", "application/x-www-form-urlencoded"} {
+			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"type":"auto","action":"pause"}`))
+			if contentType != "" {
+				r.Header.Set("Content-Type", contentType)
+			}
+			w := httptest.NewRecorder()
+			handler(w, r)
+			if w.Code != http.StatusUnsupportedMediaType {
+				t.Fatalf("%s with %q: status = %d", path, contentType, w.Code)
+			}
+		}
+	}
+	if len(requests) != 0 || len(updates) != 0 || state.AutoSwitchPaused {
+		t.Fatal("rejected request changed state")
+	}
+}
+
+func TestStatusReportsAvailableNaiveUpdate(t *testing.T) {
+	state := &types.GlobalState{StartTime: time.Now().Unix(), ServerDownPriority: map[string]int{}}
+	state.SetNaiveUpdate("v155.0.1-1", "https://github.com/klzgrad/naiveproxy/releases/tag/v155.0.1-1")
+	w := httptest.NewRecorder()
+	handleStatusAPI(state, &config.Config{}, w, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if !strings.Contains(w.Body.String(), `"naive_latest_version":"v155.0.1-1"`) {
+		t.Fatalf("status = %s", w.Body.String())
+	}
+}
+
+func TestNaiveUpdateRunsInBackgroundOneAtATime(t *testing.T) {
+	state := &types.GlobalState{StartTime: time.Now().Unix(), ServerDownPriority: map[string]int{}}
+	release := make(chan struct{})
+	upgrade := func(context.Context, *types.GlobalState) (string, error) {
+		<-release
+		return "", errors.New("boom")
+	}
+	w := httptest.NewRecorder()
+	handleNaiveUpdateAPI(state, w, jsonRequest("/api/naive-update", ""), upgrade)
+	if w.Code != http.StatusOK {
+		t.Fatalf("first click = %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	handleNaiveUpdateAPI(state, w, jsonRequest("/api/naive-update", ""), upgrade)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("second click while updating = %d", w.Code)
+	}
+	if updating, _ := state.NaiveUpgradeStatus(); !updating {
+		t.Fatal("status does not report the running update")
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		updating, lastErr := state.NaiveUpgradeStatus()
+		if !updating && lastErr == "boom" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("updating=%v err=%q", updating, lastErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	w = httptest.NewRecorder()
+	handleNaiveUpdateAPI(state, w, httptest.NewRequest(http.MethodPost, "/api/naive-update", nil), upgrade)
+	if w.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("non-JSON click = %d", w.Code)
 	}
 }

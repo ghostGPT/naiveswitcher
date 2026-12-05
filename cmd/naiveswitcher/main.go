@@ -5,6 +5,7 @@ import (
 	"flag"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"naiveswitcher/internal/config"
@@ -15,6 +16,7 @@ import (
 	"naiveswitcher/pkg/log"
 	"naiveswitcher/pkg/naive"
 	"naiveswitcher/pkg/proxy"
+	"naiveswitcher/pkg/redact"
 	"naiveswitcher/pkg/subscription"
 	"naiveswitcher/pkg/switcher"
 )
@@ -65,6 +67,8 @@ func main() {
 		return // 显示版本后退出
 	}
 
+	redact.RegisterSecret(cfg.SubscribeURL, "<订阅链接>")
+	redact.RegisterSecret(strings.Replace(cfg.SubscribeURL, "http2://", "https://", 1), "<订阅链接>")
 	common.Init()
 	if err := naive.Init(); err != nil {
 		panic(err)
@@ -85,6 +89,7 @@ func main() {
 		state.AutoSwitchPaused = ps.AutoSwitchPaused
 		state.LockedServer = ps.LockedServer
 		state.AutoSwitchMutex.Unlock()
+		redact.Register(ps.LockedServer)
 	}
 
 	// 初始化服务器列表

@@ -9,25 +9,6 @@ import (
 	"testing"
 )
 
-func BenchmarkFastestLargeResponse(b *testing.B) {
-	response := make([]byte, 8<<20)
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Write(response)
-	}))
-	defer server.Close()
-	previousClient := http.DefaultClient
-	http.DefaultClient = server.Client()
-	defer func() { http.DefaultClient = previousClient }()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := Fastest([]string{server.URL}, map[string]int{}, ""); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkSubscriptionLargeList(b *testing.B) {
 	var decoded strings.Builder
 	for i := 0; i < 5000; i++ {
