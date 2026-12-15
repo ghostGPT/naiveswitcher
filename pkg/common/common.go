@@ -10,9 +10,11 @@ import (
 var (
 	Debug bool
 
-	BasePath     string
-	naiveVersion string
-	naiveMutex   sync.RWMutex
+	BasePath string
+	// NaiveConcurrency 在启动 naive 前设置一次，1 表示不传 --insecure-concurrency。
+	NaiveConcurrency = 1
+	naiveVersion     string
+	naiveMutex       sync.RWMutex
 )
 
 func GetNaive() string {

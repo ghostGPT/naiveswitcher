@@ -17,6 +17,8 @@ Usage of ./naiveswitcher:
     	自动切换到最快服务器的间隔时间（分钟） (default 30)
   -b string
     	启动节点（默认为 naive 节点 https://a:b@domain:port）
+  -c int
+    	naive 隧道连接数（--insecure-concurrency，1 为不启用，最大 8） (default 1)
   -d	调试模式
   -l string
     	监听端口 (default "0.0.0.0:1080")
@@ -30,6 +32,13 @@ Usage of ./naiveswitcher:
   -w string
     	Web 控制台端口 (default "0.0.0.0:1081")
 ```
+
+### 多隧道连接（-c）
+
+`-c N`（N > 1）会给 naive 加上 `--insecure-concurrency=N`，让本地到节点建立 N 条隧道连接，新连接轮流分配到各条隧道上。
+出国段丢包时，一次丢包只阻塞约 1/N 的连接，可缓解多个连接被同一个丢包一起卡住的问题；单个连接（如单线程下载）不会因此变快。
+代价是多条并行 TLS 连接的流量特征更明显，服务端开 BBR 后吞吐提升也有限。建议先用 2 实测，确有改善再保留，最多不超过 4。
+测速仍走单连接直连节点，不受该参数影响。
 
 ### 故障恢复与自动切换
 

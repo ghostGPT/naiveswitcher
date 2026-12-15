@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/mod/semver"
@@ -37,12 +38,20 @@ func NaiveCmd(state *types.GlobalState, proxy string) (*exec.Cmd, context.Cancel
 	}
 	// 创建一个可取消的子context
 	ctx, cancel := context.WithCancel(state.AppContext)
-	cmd := exec.CommandContext(ctx, common.BasePath+"/"+version, "--listen=socks://"+common.UpstreamListenPort, "--proxy="+proxy)
+	cmd := exec.CommandContext(ctx, common.BasePath+"/"+version, naiveArgs(proxy, common.NaiveConcurrency)...)
 
 	// 设置进程组，确保可以杀死整个进程树
 	cmd.SysProcAttr = getSysProcAttr()
 
 	return cmd, cancel, nil
+}
+
+func naiveArgs(proxy string, concurrency int) []string {
+	args := []string{"--listen=socks://" + common.UpstreamListenPort, "--proxy=" + proxy}
+	if concurrency > 1 {
+		args = append(args, "--insecure-concurrency="+strconv.Itoa(concurrency))
+	}
+	return args
 }
 
 func getNaiveList() []string {

@@ -79,6 +79,7 @@ func main() {
 		println(err.Error())
 		return
 	}
+	common.NaiveConcurrency = cfg.NaiveConcurrency
 
 	// 尝试加载持久化状态
 	ps, err := types.LoadPersistedState(common.BasePath)

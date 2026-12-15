@@ -5,6 +5,9 @@ import (
 	"fmt"
 )
 
+// MaxNaiveConcurrency 限制并发隧道连接数，过多只会放大流量特征和服务端负载。
+const MaxNaiveConcurrency = 8
+
 // Config 应用配置
 type Config struct {
 	SubscribeURL       string
@@ -15,6 +18,7 @@ type Config struct {
 	BootstrapNode      string
 	Version            string
 	UpdateRepo         string // GitHub 仓库用于自更新，格式: "owner/repo"
+	NaiveConcurrency   int    // naive --insecure-concurrency，1 表示不启用
 }
 
 // NewConfig 创建新的配置实例
@@ -36,6 +40,7 @@ func (c *Config) ParseFlags() bool {
 	flag.IntVar(&c.AutoSwitchDuration, "a", 30, "Auto switch fastest duration (minutes)")
 	flag.StringVar(&c.BootstrapNode, "b", "", "Bootup node (default naive node https://a:b@domain:port)")
 	flag.StringVar(&c.UpdateRepo, "u", "ghostGPT/naiveswitcher", "GitHub repository for self-update (owner/repo)")
+	flag.IntVar(&c.NaiveConcurrency, "c", 1, "Naive tunnel connections (--insecure-concurrency, 1 = disabled, max 8)")
 	flag.BoolVar(&showVersion, "v", false, "Show version")
 	flag.Parse()
 
@@ -54,6 +59,10 @@ func (c *Config) Validate() error {
 
 	if c.AutoSwitchDuration < 30 {
 		return fmt.Errorf("auto switch duration must be at least 30 minutes")
+	}
+
+	if c.NaiveConcurrency < 1 || c.NaiveConcurrency > MaxNaiveConcurrency {
+		return fmt.Errorf("naive concurrency must be between 1 and %d", MaxNaiveConcurrency)
 	}
 
 	return nil
