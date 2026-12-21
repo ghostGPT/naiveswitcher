@@ -89,7 +89,7 @@ func TestPeriodicSelectionReplacesUnreachableCurrentNode(t *testing.T) {
 
 // connectProxy is a minimal proxy that, like forwardproxy, requires
 // Basic credentials on CONNECT.
-func connectProxy(t *testing.T, wantAuth string, connects *atomic.Int32) *httptest.Server {
+func connectProxy(t *testing.T, wantAuth, targetAddr string, connects *atomic.Int32) *httptest.Server {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			http.NotFound(w, r) // cover site: what fetching a path from the node returns
@@ -100,8 +100,12 @@ func connectProxy(t *testing.T, wantAuth string, connects *atomic.Int32) *httpte
 			w.WriteHeader(http.StatusProxyAuthRequired)
 			return
 		}
+		if r.Host != targetAddr {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		connects.Add(1)
-		upstream, err := net.Dial("tcp", r.Host)
+		upstream, err := net.Dial("tcp", targetAddr)
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
 			return
@@ -159,7 +163,9 @@ func useNaive(t *testing.T) {
 
 func TestProbeTunnelsThroughNodeWithCredentials(t *testing.T) {
 	useNaive(t)
+	var requests atomic.Int32
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
 		if r.URL.Path == "/generate_204" {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -168,7 +174,7 @@ func TestProbeTunnelsThroughNodeWithCredentials(t *testing.T) {
 	}))
 	defer target.Close()
 	var connects atomic.Int32
-	proxy := connectProxy(t, "user:key", &connects)
+	proxy := connectProxy(t, "user:key", target.Listener.Addr().String(), &connects)
 	node, _ := url.Parse(proxy.URL)
 	node.User = url.UserPassword("user", "key")
 	wrongKey := *node
@@ -179,15 +185,17 @@ func TestProbeTunnelsThroughNodeWithCredentials(t *testing.T) {
 	if err := ProbeNode(ctx, node); err != nil {
 		t.Fatalf("healthy node failed: %v", err)
 	}
-	if connects.Load() != 1 {
-		t.Fatalf("probe did not tunnel through the node (connects=%d)", connects.Load())
+	// The official client may open multiple CONNECTs for a single request.
+	// Count actual requests at the target and require an authenticated tunnel.
+	if connects.Load() == 0 || requests.Load() != 1 {
+		t.Fatalf("authenticated connects=%d, target requests=%d", connects.Load(), requests.Load())
 	}
-	if err := ProbeNode(ctx, &wrongKey); err == nil {
+	if err := ProbeNode(ctx, &wrongKey); err == nil || requests.Load() != 1 {
 		t.Fatal("node rejecting the account must fail the probe")
 	}
 
 	useLocalProbe(t, target, "/cover-page")
-	if err := ProbeNode(ctx, node); err == nil {
+	if err := ProbeNode(ctx, node); err == nil || requests.Load() != 2 {
 		t.Fatal("a non-204 response must fail the probe")
 	}
 }
