@@ -28,25 +28,30 @@ func Init() error {
 
 // naive version: naiveproxy-v130.0.6723.40-5-mac-x64
 func NaiveCmd(state *types.GlobalState, proxy string) (*exec.Cmd, context.CancelFunc, error) {
-	version := common.GetNaive()
-	if version == "" {
-		return nil, nil, errors.New("no naive found")
-	}
-	if proxy == "" {
-		return nil, nil, errors.New("no proxy found")
-	}
-	// 创建一个可取消的子context
 	ctx, cancel := context.WithCancel(state.AppContext)
-	cmd := exec.CommandContext(ctx, common.BasePath+"/"+version, naiveArgs(proxy, common.NaiveConcurrency)...)
-
-	// 设置进程组，确保可以杀死整个进程树
-	cmd.SysProcAttr = getSysProcAttr()
-
+	cmd, err := newCommand(ctx, common.UpstreamListenPort, proxy, common.NaiveConcurrency)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
 	return cmd, cancel, nil
 }
 
-func naiveArgs(proxy string, concurrency int) []string {
-	args := []string{"--listen=socks://" + common.UpstreamListenPort, "--proxy=" + proxy}
+func newCommand(ctx context.Context, listen, proxy string, concurrency int) (*exec.Cmd, error) {
+	version := common.GetNaive()
+	if version == "" {
+		return nil, errors.New("no naive found")
+	}
+	if proxy == "" {
+		return nil, errors.New("no proxy found")
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(common.BasePath, version), naiveArgs(listen, proxy, concurrency)...)
+	cmd.SysProcAttr = getSysProcAttr()
+	return cmd, nil
+}
+
+func naiveArgs(listen, proxy string, concurrency int) []string {
+	args := []string{"--listen=socks://" + listen, "--proxy=" + proxy}
 	if concurrency > 1 {
 		args = append(args, "--insecure-concurrency="+strconv.Itoa(concurrency))
 	}

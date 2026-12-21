@@ -35,7 +35,11 @@ func Switcher(state *types.GlobalState, cfg *config.Config, doSwitch <-chan type
 				state.FinishAutoSwitch()
 			}
 			if req.Result != nil {
-				req.Result <- err
+				select {
+				case req.Result <- err:
+				case <-ctx.Done():
+					return
+				}
 			}
 			if err != nil {
 				log.DebugF("Error switching: %v\n", err)
@@ -164,7 +168,11 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 	}
 
 	// 获取最新的服务器列表
-	hostUrls, err := subscription.Subscription(cfg.SubscribeURL)
+	ctx := state.AppContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hostUrls, err := subscription.SubscriptionContext(ctx, cfg.SubscribeURL)
 	if err != nil {
 		log.DebugF("Error updating subscription: %v\n", err)
 		hostUrls = oldHostUrls
@@ -174,12 +182,11 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 	state.ServerDownPriorityMutex.RLock()
 	priority := maps.Clone(state.ServerDownPriority)
 	state.ServerDownPriorityMutex.RUnlock()
-	var newFastestUrl string
+	var current string
 	if periodic && state.IsNaiveRunning() {
-		newFastestUrl, err = subscription.FastestWithCurrent(hostUrls, priority, state.CurrentServer())
-	} else {
-		newFastestUrl, err = subscription.Fastest(hostUrls, priority, deadServer)
+		current = state.CurrentServer()
 	}
+	newFastestUrl, err := subscription.FastestContext(ctx, hostUrls, priority, deadServer, current)
 	state.ServerDownPriorityMutex.Lock()
 	state.ServerDownPriority = priority
 	state.ServerDownPriorityMutex.Unlock()

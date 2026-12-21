@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -10,10 +11,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"naiveswitcher/pkg/common"
+	"naiveswitcher/pkg/naive"
 )
 
 func stubProbe(t testing.TB, probe func(*url.URL) error) {
@@ -79,15 +87,16 @@ func TestPeriodicSelectionReplacesUnreachableCurrentNode(t *testing.T) {
 	}
 }
 
-// connectProxy is a minimal HTTPS proxy that, like forwardproxy, requires
+// connectProxy is a minimal proxy that, like forwardproxy, requires
 // Basic credentials on CONNECT.
 func connectProxy(t *testing.T, wantAuth string, connects *atomic.Int32) *httptest.Server {
-	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			http.NotFound(w, r) // cover site: what fetching a path from the node returns
 			return
 		}
 		if r.Header.Get("Proxy-Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte(wantAuth)) {
+			w.Header().Set("Proxy-Authenticate", `Basic realm="test"`)
 			w.WriteHeader(http.StatusProxyAuthRequired)
 			return
 		}
@@ -106,7 +115,21 @@ func connectProxy(t *testing.T, wantAuth string, connects *atomic.Int32) *httpte
 		go func() { io.Copy(upstream, buf); upstream.Close() }()
 		io.Copy(conn, upstream)
 		conn.Close()
-	}))
+	})
+	var proxy *httptest.Server
+	if runtime.GOOS == "linux" {
+		proxy = httptest.NewTLSServer(handler)
+		cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw})
+		ca := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(ca, cert, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SSL_CERT_FILE", ca)
+	} else {
+		// The macOS and Windows clients use the OS trust store. Keep the
+		// CONNECT fixture on loopback and test target TLS on every platform.
+		proxy = httptest.NewServer(handler)
+	}
 	t.Cleanup(proxy.Close)
 	return proxy
 }
@@ -118,7 +141,24 @@ func useLocalProbe(t *testing.T, target *httptest.Server, path string) {
 	t.Cleanup(func() { ProbeTarget, probeTransport = previousTarget, previousTransport })
 }
 
+func useNaive(t *testing.T) {
+	t.Helper()
+	path := os.Getenv("NAIVE_BIN")
+	if path == "" {
+		t.Skip("set NAIVE_BIN to the official NaiveProxy binary")
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBase, oldName := common.BasePath, common.GetNaive()
+	common.BasePath = filepath.Dir(path)
+	common.SetNaive(filepath.Base(path))
+	t.Cleanup(func() { common.BasePath = oldBase; common.SetNaive(oldName) })
+}
+
 func TestProbeTunnelsThroughNodeWithCredentials(t *testing.T) {
+	useNaive(t)
 	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/generate_204" {
 			w.WriteHeader(http.StatusNoContent)
@@ -129,22 +169,25 @@ func TestProbeTunnelsThroughNodeWithCredentials(t *testing.T) {
 	defer target.Close()
 	var connects atomic.Int32
 	proxy := connectProxy(t, "user:key", &connects)
-	node, _ := url.Parse(strings.Replace(proxy.URL, "https://", "https://user:key@", 1))
-	wrongKey, _ := url.Parse(strings.Replace(proxy.URL, "https://", "https://user:bad@", 1))
-
+	node, _ := url.Parse(proxy.URL)
+	node.User = url.UserPassword("user", "key")
+	wrongKey := *node
+	wrongKey.User = url.UserPassword("user", "bad")
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
 	useLocalProbe(t, target, "/generate_204")
-	if err := ProbeNode(context.Background(), node); err != nil {
+	if err := ProbeNode(ctx, node); err != nil {
 		t.Fatalf("healthy node failed: %v", err)
 	}
 	if connects.Load() != 1 {
 		t.Fatalf("probe did not tunnel through the node (connects=%d)", connects.Load())
 	}
-	if err := ProbeNode(context.Background(), wrongKey); err == nil {
+	if err := ProbeNode(ctx, &wrongKey); err == nil {
 		t.Fatal("node rejecting the account must fail the probe")
 	}
 
 	useLocalProbe(t, target, "/cover-page")
-	if err := ProbeNode(context.Background(), node); err == nil {
+	if err := ProbeNode(ctx, node); err == nil {
 		t.Fatal("a non-204 response must fail the probe")
 	}
 }
@@ -218,4 +261,131 @@ func TestProbesBoundedAndCanceledOnEarlySelection(t *testing.T) {
 	if err != nil || active.Load() != 0 || started.Load() > maxConcurrentProbes+2 {
 		t.Fatalf("err=%v active=%d started=%d", err, active.Load(), started.Load())
 	}
+}
+
+func TestProbeProcessesIsolatedAndReapedOnCancel(t *testing.T) {
+	useNaive(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ready := make(chan *url.URL, 3)
+	done := make(chan error, 3)
+	for range 3 {
+		go func() {
+			done <- naive.WithProbe(ctx, "https://user:key@127.0.0.1:1", func(ctx context.Context, socks *url.URL) error {
+				ready <- socks
+				<-ctx.Done()
+				return ctx.Err()
+			})
+		}()
+	}
+	addresses := make(map[string]bool)
+	passwords := make(map[string]bool)
+	for range 3 {
+		select {
+		case endpoint := <-ready:
+			password, ok := endpoint.User.Password()
+			if endpoint.Hostname() != "127.0.0.1" || endpoint.Host == common.UpstreamListenPort || addresses[endpoint.Host] || !ok || password == "" || passwords[password] {
+				t.Error("probe must have a distinct protected loopback listener")
+			}
+			addresses[endpoint.Host] = true
+			passwords[password] = true
+			c, err := net.DialTimeout("tcp", endpoint.Host, time.Second)
+			if err != nil {
+				t.Error(err)
+				continue
+			}
+			c.SetDeadline(time.Now().Add(time.Second))
+			_, err = c.Write([]byte{5, 2, 0, 2})
+			var reply [2]byte
+			if err == nil {
+				_, err = io.ReadFull(c, reply[:])
+			}
+			c.Close()
+			if err != nil || reply != [2]byte{5, 2} {
+				t.Errorf("SOCKS authentication %x: %v", reply, err)
+			}
+		case <-ctx.Done():
+			t.Error("probe startup timed out")
+		}
+	}
+	cancel()
+	for range 3 {
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("cancellation: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("child not reaped")
+		}
+	}
+	for addr := range addresses {
+		if c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond); err == nil {
+			c.Close()
+			t.Error("temporary listener survived cancellation")
+		}
+	}
+}
+
+func TestProbeBudgetAndParentCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	prev := ProbeNode
+	defer func() { ProbeNode = prev }()
+	var active atomic.Int32
+	ProbeNode = func(ctx context.Context, u *url.URL) error {
+		deadline, ok := ctx.Deadline()
+		if left := time.Until(deadline); !ok || left > 5*time.Second || left < 4*time.Second {
+			t.Errorf("per-node deadline: %v", left)
+		}
+		if active.Add(1) == 3 {
+			cancel()
+		}
+		<-ctx.Done()
+		active.Add(-1)
+		return ctx.Err()
+	}
+	nodes := []string{"https://example.test:1", "https://example.test:2", "https://example.test:3", "https://example.test:4"}
+	if _, err := FastestContext(ctx, nodes, nil, "", ""); !errors.Is(err, context.Canceled) || active.Load() != 0 {
+		t.Fatalf("selection err=%v active=%d", err, active.Load())
+	}
+}
+
+func TestNoDirectFallbackWithoutNaive(t *testing.T) {
+	old := common.GetNaive()
+	common.SetNaive("")
+	t.Cleanup(func() { common.SetNaive(old) })
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	useLocalProbe(t, server, "/")
+	node, _ := url.Parse(server.URL)
+	if err := ProbeNode(t.Context(), node); err == nil || requests.Load() != 0 {
+		t.Fatalf("fallback request, err=%v", err)
+	}
+}
+
+func TestProbeRoundStopsAfterTwentySeconds(t *testing.T) {
+	prev := ProbeNode
+	defer func() { ProbeNode = prev }()
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		ProbeNode = func(ctx context.Context, u *url.URL) error {
+			attempts.Add(1)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		nodes := make([]string, 100)
+		for i := range nodes {
+			nodes[i] = fmt.Sprintf("https://example.test:%d", i+1)
+		}
+		start := time.Now()
+		_, err := Fastest(nodes, nil, "")
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 20*time.Second || attempts.Load() != 12 {
+			t.Fatalf("duration=%v attempts=%d err=%v", time.Since(start), attempts.Load(), err)
+		}
+	})
 }

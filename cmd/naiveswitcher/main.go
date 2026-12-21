@@ -57,7 +57,7 @@ func main() {
 
 	state := &types.GlobalState{
 		ServerDownPriority: make(map[string]int),
-		AppContext:         ctxWithCancel, // 设置应用程序上下文
+		AppContext:         ctx, // 设置应用程序上下文
 		StartTime:          time.Now().Unix(),
 	}
 
@@ -104,7 +104,7 @@ func main() {
 	state.AutoSwitchMutex.RUnlock()
 
 	if paused && locked != "" {
-		if hostUrls, subErr := subscription.Subscription(cfg.SubscribeURL); subErr == nil {
+		if hostUrls, subErr := subscription.SubscriptionContext(ctx, cfg.SubscribeURL); subErr == nil {
 			state.SetServers(hostUrls)
 		} else {
 			log.DebugF("Error updating subscription: %v\n", subErr)
@@ -124,6 +124,9 @@ func main() {
 		}
 	}
 
+	if ctx.Err() != nil && state.NaiveCmd == nil {
+		return
+	}
 	// 启动统一 SOCKS5 TCP/UDP 入口
 	l, err := net.Listen("tcp", cfg.ListenPort)
 	if err != nil {
@@ -136,14 +139,18 @@ func main() {
 	doSwitch := make(chan types.SwitchRequest, 100)
 	doCheckUpdate := make(chan struct{}, 10)
 
-	go switcher.Switcher(state, cfg, doSwitch)
+	switchDone := make(chan struct{})
+	go func() {
+		defer close(switchDone)
+		switcher.Switcher(state, cfg, doSwitch)
+	}()
 	go switcher.MonitorProcess(state, doSwitch)
 
 	go updater.Updater(state, cfg, gracefulShutdown, doCheckUpdate)
 
 	doCheckUpdate <- struct{}{}
 
-	go autoSwitchLoop(ctxWithCancel, state, time.Duration(cfg.AutoSwitchDuration)*time.Minute, doSwitch, doCheckUpdate)
+	go autoSwitchLoop(ctx, state, time.Duration(cfg.AutoSwitchDuration)*time.Minute, doSwitch, doCheckUpdate)
 
 	go proxy.ServeTCP(state, l, doSwitch)
 
@@ -157,6 +164,8 @@ func main() {
 
 	// 停止接收连接；通道由发送方使用，不能在这里关闭
 	l.Close()
+	// Wait for canceled probe processes to be reaped before exiting.
+	<-switchDone
 
 	// 最后安全地停止 naive 进程
 	state.NaiveCmdLock.Lock()

@@ -78,7 +78,7 @@ func ServeWeb(state *types.GlobalState, config *config.Config, doSwitch chan<- t
 }
 
 func handleSubscription(state *types.GlobalState, config *config.Config, w http.ResponseWriter, r *http.Request) {
-	newHostUrls, err := subscription.Subscription(config.SubscribeURL)
+	newHostUrls, err := subscription.SubscriptionContext(r.Context(), config.SubscribeURL)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		w.Write([]byte(redact.Text(err.Error()) + "\n"))

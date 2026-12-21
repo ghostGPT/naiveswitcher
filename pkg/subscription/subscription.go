@@ -4,11 +4,11 @@ import (
 	"bufio"
 	"cmp"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"slices"
@@ -18,13 +18,18 @@ import (
 	"time"
 
 	"naiveswitcher/pkg/log"
+	"naiveswitcher/pkg/naive"
 	"naiveswitcher/pkg/redact"
 )
 
 func Subscription(subscribeURL string) ([]string, error) {
+	return SubscriptionContext(context.Background(), subscribeURL)
+}
+
+func SubscriptionContext(parent context.Context, subscribeURL string) ([]string, error) {
 	const maxSubscriptionBytes = 16 << 20
 	var hostUrls []string
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 
 	subscribeURL = strings.Replace(subscribeURL, "http2://", "https://", 1)
@@ -96,24 +101,16 @@ var probeTransport = func() *http.Transport {
 	return http.DefaultTransport.(*http.Transport).Clone()
 }
 
-// ProbeNode measures the real proxy path: TLS to the node, an authenticated
-// CONNECT, and a small HTTPS request through it. Fetching a path from the node
-// directly only reaches its probe-resistance cover site, which says nothing
-// about whether this account can proxy through the node.
+// Let the installed NaiveProxy handle all node-facing connections. Go only
+// sends the target request over the isolated loopback SOCKS endpoint.
 var ProbeNode = func(ctx context.Context, node *url.URL) error {
+	return naive.WithProbe(ctx, node.String(), requestProbe)
+}
+
+func requestProbe(ctx context.Context, socks *url.URL) error {
 	transport := probeTransport()
-	transport.Proxy = http.ProxyURL(node)
+	transport.Proxy = http.ProxyURL(socks)
 	transport.DisableKeepAlives = true
-	// Go speaks HTTP/1.1 CONNECT; never negotiate h2 with the node.
-	transport.ForceAttemptHTTP2 = false
-	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-	tlsConfig := transport.TLSClientConfig
-	if tlsConfig == nil {
-		tlsConfig = &tls.Config{}
-	}
-	tlsConfig = tlsConfig.Clone()
-	tlsConfig.NextProtos = []string{"http/1.1"}
-	transport.TLSClientConfig = tlsConfig
 	defer transport.CloseIdleConnections()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ProbeTarget, nil)
@@ -136,31 +133,44 @@ var ProbeNode = func(ctx context.Context, node *url.URL) error {
 }
 
 func Fastest(hostUrls []string, serverPriority map[string]int, deadServer string) (string, error) {
-	return fastest(hostUrls, serverPriority, deadServer, "")
+	return FastestContext(context.Background(), hostUrls, serverPriority, deadServer, "")
 }
 
 // FastestWithCurrent requires a meaningful improvement before disrupting sessions.
 func FastestWithCurrent(hostUrls []string, serverPriority map[string]int, current string) (string, error) {
-	return fastest(hostUrls, serverPriority, "", current)
+	return FastestContext(context.Background(), hostUrls, serverPriority, "", current)
 }
 
 func worthSwitching(current, candidate time.Duration) bool {
 	return current-candidate >= 50*time.Millisecond && candidate <= current*4/5
 }
 
-const maxConcurrentProbes = 16
+const (
+	maxConcurrentProbes = 3
+	nodeProbeTimeout    = 5 * time.Second
+	roundTimeout        = 20 * time.Second
+)
 
-func fastest(hostUrls []string, serverPriority map[string]int, deadServer, current string) (string, error) {
+// FastestContext probes the current node first on periodic checks. Recovery
+// can finish as soon as three healthy candidates have responded.
+func FastestContext(parent context.Context, hostUrls []string, serverPriority map[string]int, deadServer, current string) (string, error) {
 	type result struct {
 		node    *url.URL
 		err     error
 		elapsed time.Duration
 	}
-	// Probe the complete proxy URL. The transport resolves it using the configured DNS.
+	ctx, cancel := context.WithTimeout(parent, roundTimeout)
+	deadline, _ := ctx.Deadline()
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	// Different accounts or ports can share a hostname.
 	seen := make(map[string]bool)
 	hosts := make(map[string]bool)
 	var nodes []*url.URL
 	for _, raw := range hostUrls {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if seen[raw] {
 			continue
 		}
@@ -179,9 +189,13 @@ func fastest(hostUrls []string, serverPriority map[string]int, deadServer, curre
 		return "", errors.New("no hosts")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	var wg sync.WaitGroup
-	defer func() { cancel(); wg.Wait() }()
+	// A slow prefix must not starve later entries on every bounded round.
+	candidates := nodes
+	if seen[current] {
+		candidates = nodes[1:]
+	}
+	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
+
 	results := make(chan result, maxConcurrentProbes)
 	probe := ProbeNode
 	var successes []result
@@ -189,13 +203,19 @@ func fastest(hostUrls []string, serverPriority map[string]int, deadServer, curre
 	var currentHealthy bool
 	var running int
 	for len(nodes) > 0 || running > 0 {
-		for running < maxConcurrentProbes && len(nodes) > 0 && ctx.Err() == nil {
+		// A node timer may fire just before the round timer with the same deadline.
+		for running < maxConcurrentProbes && len(nodes) > 0 && ctx.Err() == nil && time.Now().Before(deadline) {
 			u := nodes[0]
 			nodes = nodes[1:]
 			running++
 			wg.Go(func() {
+				nodeCtx, stop := context.WithTimeout(ctx, nodeProbeTimeout)
+				defer stop()
 				start := time.Now()
-				err := probe(ctx, u)
+				err := probe(nodeCtx, u)
+				if err == nil {
+					err = nodeCtx.Err()
+				}
 				results <- result{u, err, time.Since(start)}
 			})
 		}
@@ -216,7 +236,13 @@ func fastest(hostUrls []string, serverPriority map[string]int, deadServer, curre
 			break
 		}
 	}
+	if err := parent.Err(); err != nil {
+		return "", err
+	}
 	if len(successes) == 0 {
+		if !time.Now().Before(deadline) {
+			return "", context.DeadlineExceeded
+		}
 		return "", errors.New("no valid hosts found")
 	}
 	slices.SortFunc(successes, func(a, b result) int {

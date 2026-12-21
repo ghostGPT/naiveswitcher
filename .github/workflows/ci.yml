@@ -22,6 +22,16 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           cache: true
+      - name: Install verified NaiveProxy for loopback integration tests
+        working-directory: ${{ runner.temp }}
+        run: |
+          tag=v154.0.8037.49-5
+          archive="naiveproxy-$tag-linux-x64.tar.xz"
+          curl -fsSL --retry 3 "https://github.com/klzgrad/naiveproxy/releases/download/$tag/$archive" -o "$archive"
+          echo "80214dfea1767f6ecf63a3a79dc9f48b203460f51abc609357fff48dd5844c7d  $archive" | sha256sum -c -
+          tar -xf "$archive" --strip-components=1 "naiveproxy-$tag-linux-x64/naive"
+          chmod +x naive
+          echo "NAIVE_BIN=$RUNNER_TEMP/naive" >> "$GITHUB_ENV"
       - name: Test with race detector
         run: go test -race ./...
       - name: Vet
