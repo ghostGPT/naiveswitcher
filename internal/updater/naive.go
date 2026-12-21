@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"naiveswitcher/internal/types"
 	"naiveswitcher/pkg/common"
@@ -41,7 +40,7 @@ func UpgradeNaive(ctx context.Context, state *types.GlobalState) (string, error)
 	if latest.AssetURL == "" {
 		return "", fmt.Errorf("naiveproxy %s has no package for this platform", latest.Tag)
 	}
-	newNaive, err := downloadNaive(ctx, latest.AssetURL)
+	newNaive, err := downloadNaive(ctx, latest)
 	if err != nil {
 		return "", fmt.Errorf("downloading naiveproxy %s: %w", latest.Tag, err)
 	}
@@ -57,6 +56,11 @@ func UpgradeNaive(ctx context.Context, state *types.GlobalState) (string, error)
 	common.SetNaive(newNaive)
 	if err := startNaiveLocked(state); err != nil {
 		common.SetNaive(oldNaive)
+		if newNaive != oldNaive {
+			if removeErr := os.Remove(filepath.Join(common.BasePath, newNaive)); removeErr != nil && !os.IsNotExist(removeErr) {
+				err = errors.Join(err, removeErr)
+			}
+		}
 		if restoreErr := startNaiveLocked(state); restoreErr != nil {
 			err = errors.Join(err, fmt.Errorf("restoring %s: %w", oldNaive, restoreErr))
 		}
@@ -112,8 +116,11 @@ func removeOlderNaives(keep ...string) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.Type().IsRegular() || !strings.HasPrefix(name, "naiveproxy") ||
-			strings.HasSuffix(name, ".tmp") || slices.Contains(keep, name) {
+		_, platform, ok := naive.ParseBinary(name)
+		if !entry.Type().IsRegular() || !ok || slices.Contains(keep, name) {
+			continue
+		}
+		if !slices.ContainsFunc(keep, func(kept string) bool { _, p, valid := naive.ParseBinary(kept); return valid && p == platform }) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(common.BasePath, name)); err != nil {

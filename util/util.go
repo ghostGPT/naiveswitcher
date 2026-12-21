@@ -1,9 +1,11 @@
 package util
 
 import (
+	"context"
 	"net"
 	"net/url"
 	"sync"
+	"time"
 )
 
 type HostIps struct {
@@ -11,54 +13,42 @@ type HostIps struct {
 	IPs []string
 }
 
-func BatchLookupURLsIP(hostUrls []string) map[string]HostIps {
+func BatchLookupURLsIP(parent context.Context, hostUrls []string) map[string]HostIps {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	unique := make(map[string]string)
+	for _, raw := range hostUrls {
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			unique[u.Hostname()] = raw
+		}
+	}
 	hostIps := make(map[string]HostIps)
-	hostIpsLock := new(sync.Mutex)
-
-	wg := new(sync.WaitGroup)
-	wg.Add(len(hostUrls))
-	for _, hostUrl := range hostUrls {
-		go func(_hostUrl string) {
-			defer wg.Done()
-			u, err := url.Parse(_hostUrl)
-			if err != nil {
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 16)
+lookup:
+	for host, raw := range unique {
+		select {
+		case <-ctx.Done():
+			break lookup
+		case slots <- struct{}{}:
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(addrs) == 0 {
 				return
 			}
-
-			// 检查是否已存在需要加读锁
-			hostIpsLock.Lock()
-			_, exists := hostIps[u.Hostname()]
-			hostIpsLock.Unlock()
-
-			if exists {
-				return
+			ips := make([]string, len(addrs))
+			for i, addr := range addrs {
+				ips[i] = addr.IP.String()
 			}
-
-			ip, err := net.LookupIP(u.Hostname())
-			if err != nil {
-				return
-			}
-			if len(ip) == 0 {
-				return
-			}
-			var ips []string
-			for _, ipAddr := range ip {
-				ips = append(ips, ipAddr.String())
-			}
-
-			// 写入前再次检查（double-check），避免重复查询后重复写入
-			hostIpsLock.Lock()
-			defer hostIpsLock.Unlock()
-			if _, exists := hostIps[u.Hostname()]; !exists {
-				hostIps[u.Hostname()] = HostIps{
-					URL: _hostUrl,
-					IPs: ips,
-				}
-			}
-		}(hostUrl)
+			mu.Lock()
+			hostIps[host] = HostIps{URL: raw, IPs: ips}
+			mu.Unlock()
+		})
 	}
 	wg.Wait()
-
 	return hostIps
 }
 

@@ -2,17 +2,20 @@ package github
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 
-	gh "github.com/google/go-github/v68/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/ulikunitz/xz"
+
 	"naiveswitcher/pkg/common"
 )
 
@@ -53,7 +56,15 @@ func TestGitHubDownloadAssetReplacesExistingBinary(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old binary is much longer"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	gotName, err := GitHubDownloadAsset(context.Background(), server.URL+"/"+name+".tar.xz")
+	release := &NaiveRelease{AssetURL: server.URL + "/" + name + ".tar.xz", Digest: "sha256:wrong"}
+	if _, err := GitHubDownloadAsset(context.Background(), release); err == nil {
+		t.Fatal("accepted invalid digest")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "old binary is much longer" {
+		t.Fatal("replaced original on checksum failure")
+	}
+	release.Digest = fmt.Sprintf("sha256:%x", sha256.Sum256(compressed.Bytes()))
+	gotName, err := GitHubDownloadAsset(context.Background(), release)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,10 +90,9 @@ func TestLatestNaiveReleaseIsReportedNotInstalled(t *testing.T) {
 	}))
 	defer server.Close()
 	previous := newClient
-	newClient = func() *gh.Client {
-		c := gh.NewClient(nil)
-		c.BaseURL, _ = url.Parse(server.URL + "/")
-		return c
+	newClient = func() (*gh.Client, error) {
+		base := server.URL + "/"
+		return gh.NewClient(gh.WithURLs(&base, nil))
 	}
 	defer func() { newClient = previous }()
 
@@ -103,8 +113,46 @@ func TestLatestNaiveReleaseIsReportedNotInstalled(t *testing.T) {
 			t.Fatalf("%s: release = %+v, %v; want asset %q", current, got, err, want)
 		}
 	}
-	got, err = GitHubCheckGetLatestRelease(context.Background(), "klzgrad", "naiveproxy", "naiveproxy-v155.0.1-1-openwrt-aarch64_generic-static")
-	if err != nil || got != nil {
-		t.Fatalf("up-to-date binary reported %+v, %v", got, err)
+	for _, current := range []string{"naiveproxy-v155.0.1-1-openwrt-aarch64_generic-static", "naiveproxy-v155.0.1-10-linux-x64", "naiveproxy-v156.0.1.1-1-mac-x64"} {
+		got, err = GitHubCheckGetLatestRelease(context.Background(), "klzgrad", "naiveproxy", current)
+		if err != nil || got != nil {
+			t.Fatalf("up-to-date binary reported %+v, %v", got, err)
+		}
+	}
+}
+
+func TestDownloadWindowsAndHTTPError(t *testing.T) {
+	var data bytes.Buffer
+	archive := zip.NewWriter(&data)
+	w, err := archive.Create("release/naive.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write([]byte("binary")); err != nil {
+		t.Fatal(err)
+	}
+	if err = archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/error.zip" {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		w.Write(data.Bytes())
+	}))
+	defer server.Close()
+	old := common.BasePath
+	common.BasePath = t.TempDir()
+	defer func() { common.BasePath = old }()
+	if _, err := GitHubDownloadAsset(t.Context(), &NaiveRelease{AssetURL: server.URL + "/error.zip"}); err == nil {
+		t.Fatal("accepted HTTP error")
+	}
+	const name = "naiveproxy-v154.0.8037.49-5-win-x64"
+	got, err := GitHubDownloadAsset(t.Context(), &NaiveRelease{AssetURL: server.URL + "/" + name + ".zip"})
+	if err != nil || got != name+".exe" {
+		t.Fatalf("name=%q err=%v", got, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(common.BasePath, got)); err != nil || string(b) != "binary" {
+		t.Fatalf("payload=%s err=%v", b, err)
 	}
 }

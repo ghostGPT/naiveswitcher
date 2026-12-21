@@ -6,19 +6,19 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"naiveswitcher/pkg/log"
 	"naiveswitcher/pkg/redact"
-	"naiveswitcher/util"
 )
 
 func Subscription(subscribeURL string) ([]string, error) {
@@ -29,40 +29,58 @@ func Subscription(subscribeURL string) ([]string, error) {
 
 	subscribeURL = strings.Replace(subscribeURL, "http2://", "https://", 1)
 
-	req, err := http.NewRequest("GET", subscribeURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, subscribeURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid subscription URL")
 	}
-	req = req.WithContext(ctx)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("subscription request failed")
 	}
-
-	userInfo := resp.Header.Get("Subscription-Userinfo")
-	log.DebugF("Userinfo: %s\n", userInfo)
-
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("subscription returned HTTP %d", resp.StatusCode)
+	}
 	limited := &io.LimitedReader{R: resp.Body, N: maxSubscriptionBytes + 1}
 	scanner := bufio.NewScanner(base64.NewDecoder(base64.StdEncoding, limited))
 	for scanner.Scan() {
-		line := scanner.Text()
-		line = strings.Replace(line, "http2://", "https://", 1)
-		u, err := url.Parse(line)
-		if err != nil {
-			return nil, err
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
 		}
-		hostDecoded, err := base64.StdEncoding.DecodeString(u.Host)
-		if err != nil {
-			return nil, err
+		scheme, encoded, ok := strings.Cut(line, "://")
+		if !ok || (scheme != "http2" && scheme != "https") {
+			return nil, errors.New("invalid subscription entry")
 		}
-		hostUrls = append(hostUrls, "https://"+string(hostDecoded))
+		// Standard base64 can contain '/', so split off metadata before parsing the decoded authority.
+		if i := strings.IndexAny(encoded, "?#"); i >= 0 {
+			encoded = encoded[:i]
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, errors.New("invalid subscription encoding")
+		}
+		node := "https://" + string(decoded)
+		u, err := url.Parse(node)
+		if err != nil || u.Hostname() == "" || strings.ContainsAny(string(decoded), "/?#") || strings.HasSuffix(u.Host, ":") {
+			return nil, errors.New("invalid subscription node")
+		}
+		if u.Port() != "" {
+			port, err := strconv.ParseUint(u.Port(), 10, 16)
+			if err != nil || port == 0 {
+				return nil, errors.New("invalid subscription port")
+			}
+		}
+		hostUrls = append(hostUrls, node)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
 	if limited.N == 0 {
 		return nil, fmt.Errorf("subscription exceeds %d bytes", maxSubscriptionBytes)
+	}
+	if len(hostUrls) == 0 {
+		return nil, errors.New("empty subscription")
 	}
 	// Register before any probe can log these hosts.
 	redact.Register(hostUrls...)
@@ -130,144 +148,111 @@ func worthSwitching(current, candidate time.Duration) bool {
 	return current-candidate >= 50*time.Millisecond && candidate <= current*4/5
 }
 
+const maxConcurrentProbes = 16
+
 func fastest(hostUrls []string, serverPriority map[string]int, deadServer, current string) (string, error) {
-	hostIps := util.BatchLookupURLsIP(hostUrls)
-	ipHostMap := make(map[string][]util.HostIps)
-	for _, ips := range hostIps {
-		if len(ips.IPs) == 0 {
-			continue
-		}
-		ipHostMap[ips.IPs[0]] = append(ipHostMap[ips.IPs[0]], ips)
-	}
-
-	if len(ipHostMap) == 0 {
-		return "", fmt.Errorf("no hosts")
-	}
-
 	type result struct {
-		host    *url.URL
+		node    *url.URL
 		err     error
 		elapsed time.Duration
 	}
+	// Probe the complete proxy URL. The transport resolves it using the configured DNS.
+	seen := make(map[string]bool)
+	hosts := make(map[string]bool)
+	var nodes []*url.URL
+	for _, raw := range hostUrls {
+		if seen[raw] {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		seen[raw] = true
+		hosts[u.Host] = true
+		nodes = append(nodes, u)
+		if raw == current {
+			nodes[0], nodes[len(nodes)-1] = u, nodes[0]
+		}
+	}
+	if len(nodes) == 0 {
+		return "", errors.New("no hosts")
+	}
 
-	// A tunnelled request costs a few more round trips than a direct fetch.
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	results := make(chan result, len(ipHostMap)+1)
-	closeLock := new(sync.Mutex)
-	var closed bool
-
-	aliveHosts := new(sync.Map)
-
-	var probes []string
-	for _, hosts := range ipHostMap {
-		var u string
-		if len(hosts) == 1 {
-			u = hosts[0].URL
-		} else {
-		RE_RAND:
-			u = hosts[rand.Intn(len(hosts))].URL
-			if u == deadServer {
-				goto RE_RAND
-			}
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	results := make(chan result, maxConcurrentProbes)
+	probe := ProbeNode
+	var successes []result
+	var currentLatency time.Duration
+	var currentHealthy bool
+	var running int
+	for len(nodes) > 0 || running > 0 {
+		for running < maxConcurrentProbes && len(nodes) > 0 && ctx.Err() == nil {
+			u := nodes[0]
+			nodes = nodes[1:]
+			running++
+			wg.Go(func() {
+				start := time.Now()
+				err := probe(ctx, u)
+				results <- result{u, err, time.Since(start)}
+			})
 		}
-		probes = append(probes, u)
-	}
-	// Always measure the current node, even if another hostname shares its IP.
-	if current != "" && slices.Contains(hostUrls, current) && !slices.Contains(probes, current) {
-		probes = append(probes, current)
-	}
-	for _, u := range probes {
-		go func(host string) {
-			started := time.Now()
-			var finalError error
-			var proxyUrl *url.URL
-
-			defer func() {
-				closeLock.Lock()
-				if !closed {
-					results <- result{host: proxyUrl, err: finalError, elapsed: time.Since(started)}
-				}
-				closeLock.Unlock()
-			}()
-
-			proxyUrl, finalError = url.Parse(host)
-			if finalError != nil {
-				return
-			}
-
-			aliveHosts.Store(proxyUrl.Hostname(), struct{}{})
-			finalError = ProbeNode(ctx, proxyUrl)
-		}(u)
-	}
-
-	latencies := make(map[string]time.Duration)
-	var fastest []*url.URL
-	var resultCount int
-	for res := range results {
-		resultCount++
+		if running == 0 {
+			break
+		}
+		res := <-results
+		running--
 		if res.err != nil {
-			log.DebugF("check activity failed, host: %s, error: %s\n", res.host, res.err)
-		} else {
-			fastest = append(fastest, res.host)
-			latencies[res.host.String()] = res.elapsed
+			log.DebugF("check activity failed, host: %s, error: %v\n", redact.Server(res.node.String()), res.err)
+			continue
 		}
-		if (current == "" && len(fastest) > 2) || resultCount >= len(probes) {
+		successes = append(successes, res)
+		if res.node.String() == current {
+			currentLatency, currentHealthy = res.elapsed, true
+		}
+		if current == "" && len(successes) >= 3 {
 			break
 		}
 	}
-
-	closeLock.Lock()
-	closed = true
-	close(results)
-	closeLock.Unlock()
-
-	if len(fastest) == 0 {
-		return "", fmt.Errorf("no valid hosts found")
+	if len(successes) == 0 {
+		return "", errors.New("no valid hosts found")
 	}
-
-	slices.SortFunc(fastest, func(a, b *url.URL) int {
-		if priority := cmp.Compare(serverPriority[a.Hostname()], serverPriority[b.Hostname()]); priority != 0 {
+	slices.SortFunc(successes, func(a, b result) int {
+		if (a.node.String() == deadServer) != (b.node.String() == deadServer) {
+			if a.node.String() == deadServer {
+				return 1
+			}
+			return -1
+		}
+		if priority := cmp.Compare(serverPriority[a.node.Host], serverPriority[b.node.Host]); priority != 0 {
 			return priority
 		}
-		return cmp.Compare(latencies[a.String()], latencies[b.String()])
+		return cmp.Compare(a.elapsed, b.elapsed)
 	})
 
 	var minCount int
 	for k, v := range serverPriority {
-		if _, has := hostIps[k]; !has {
+		if !hosts[k] {
 			delete(serverPriority, k)
+			continue
 		}
 		if minCount == 0 || v < minCount {
 			minCount = v
 		}
 	}
 	if minCount > 100 {
-		for k := range serverPriority {
-			if serverPriority[k] <= minCount {
+		for k, v := range serverPriority {
+			if v <= minCount {
 				delete(serverPriority, k)
-				continue
+			} else {
+				serverPriority[k] -= minCount
 			}
-			serverPriority[k] -= minCount
 		}
 	}
-
-	if currentLatency, healthy := latencies[current]; current != "" && healthy {
-		candidateLatency := latencies[fastest[0].String()]
-		if !worthSwitching(currentLatency, candidateLatency) {
-			return current, nil
-		}
+	if currentHealthy && !worthSwitching(currentLatency, successes[0].elapsed) {
+		return current, nil
 	}
-	if deadServer == "" || len(fastest) == 1 {
-		return fastest[0].String(), nil
-	}
-	deadServerUrl, err := url.Parse(deadServer)
-	if err != nil {
-		return fastest[0].String(), nil
-	}
-	if deadServerUrl.Hostname() == fastest[0].Hostname() {
-		return fastest[1].String(), nil
-	}
-	return fastest[0].String(), nil
+	return successes[0].node.String(), nil
 }

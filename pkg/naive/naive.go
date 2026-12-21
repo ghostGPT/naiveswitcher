@@ -7,11 +7,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-
-	"golang.org/x/mod/semver"
 
 	"naiveswitcher/internal/types"
 	"naiveswitcher/pkg/common"
@@ -54,52 +53,71 @@ func naiveArgs(proxy string, concurrency int) []string {
 	return args
 }
 
-func getNaiveList() []string {
-	var naiveList []string
-	err := filepath.Walk(common.BasePath, func(p string, info os.FileInfo, err error) error {
+// NaiveProxy tags contain a Chromium build and a separate numeric revision.
+var versionPattern = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.([0-9]+))?-([0-9]+)$`)
+var binaryPattern = regexp.MustCompile(`^naiveproxy-(v[0-9.]+-[0-9]+)-([a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*)(?:\.exe)?$`)
+
+type Version [5]uint64
+
+func ParseVersion(tag string) (Version, bool) {
+	var v Version
+	parts := versionPattern.FindStringSubmatch(tag)
+	if parts == nil {
+		return v, false
+	}
+	for i, part := range parts[1:] {
+		if part == "" {
+			continue
+		}
+		n, err := strconv.ParseUint(part, 10, 64)
 		if err != nil {
-			return err
+			return Version{}, false
 		}
-		if info.IsDir() {
-			return nil
-		}
-		fileName := path.Base(p)
-		if !strings.HasPrefix(fileName, "naiveproxy") {
-			return nil
-		}
-		naiveList = append(naiveList, fileName)
-		return nil
-	})
+		v[i] = n
+	}
+	return v, true
+}
+
+func (v Version) Compare(other Version) int {
+	return slices.Compare(v[:], other[:])
+}
+
+func ParseBinary(name string) (Version, string, bool) {
+	parts := binaryPattern.FindStringSubmatch(name)
+	if parts == nil {
+		return Version{}, "", false
+	}
+	v, ok := ParseVersion(parts[1])
+	return v, parts[2], ok
+}
+
+func getNaiveList() []string {
+	entries, err := os.ReadDir(common.BasePath)
 	if err != nil {
-		log.DebugF("Error walking filepath: %v\n", err)
+		log.DebugF("List naive binaries: %v\n", err)
+		return nil
 	}
-	return naiveList
+	var names []string
+	for _, entry := range entries {
+		if entry.Type().IsRegular() {
+			names = append(names, entry.Name())
+		}
+	}
+	return names
 }
 
-func getNaiveVersion(fileName string) string {
-	split := strings.Split(fileName, "-")
-	if len(split) > 1 && semver.IsValid(split[1]) {
-		return split[1]
+func getLatestLocalNaiveVersion(names []string) (string, error) {
+	var latest string
+	var best Version
+	for _, name := range names {
+		if v, _, ok := ParseBinary(name); ok && (latest == "" || v.Compare(best) > 0) {
+			latest, best = name, v
+		}
 	}
-	return "v0.0.0"
-}
-
-func GetNaiveOsArchSuffix(fileName string) (string, error) {
-	split := strings.Split(fileName, "-")
-	if len(split) > 3 {
-		return strings.Join(split[3:], "-"), nil
-	}
-	return "", errors.New("no os arch suffix found")
-}
-
-func getLatestLocalNaiveVersion(naiveList []string) (string, error) {
-	if len(naiveList) == 0 {
+	if latest == "" {
 		return "", errors.New("no naive found")
 	}
-	slices.SortFunc(naiveList, func(a, b string) int {
-		return semver.Compare(getNaiveVersion(a), getNaiveVersion(b))
-	})
-	return naiveList[len(naiveList)-1], nil
+	return latest, nil
 }
 
 func AssetUrlToBinaryName(url string) string {

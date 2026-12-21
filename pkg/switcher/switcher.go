@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"sync/atomic"
 	"time"
@@ -157,7 +158,7 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 			log.DebugF("Error parsing dead server URL: %v\n", err)
 		} else {
 			state.ServerDownPriorityMutex.Lock()
-			state.ServerDownPriority[u.Hostname()]++
+			state.ServerDownPriority[u.Host]++
 			state.ServerDownPriorityMutex.Unlock()
 		}
 	}
@@ -169,14 +170,18 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 		hostUrls = oldHostUrls
 	}
 
-	// Fastest 会清理和调整优先级，必须获取写锁
-	state.ServerDownPriorityMutex.Lock()
+	// Switcher serializes writes. Status readers can use the previous snapshot during probes.
+	state.ServerDownPriorityMutex.RLock()
+	priority := maps.Clone(state.ServerDownPriority)
+	state.ServerDownPriorityMutex.RUnlock()
 	var newFastestUrl string
 	if periodic && state.IsNaiveRunning() {
-		newFastestUrl, err = subscription.FastestWithCurrent(hostUrls, state.ServerDownPriority, state.CurrentServer())
+		newFastestUrl, err = subscription.FastestWithCurrent(hostUrls, priority, state.CurrentServer())
 	} else {
-		newFastestUrl, err = subscription.Fastest(hostUrls, state.ServerDownPriority, deadServer)
+		newFastestUrl, err = subscription.Fastest(hostUrls, priority, deadServer)
 	}
+	state.ServerDownPriorityMutex.Lock()
+	state.ServerDownPriority = priority
 	state.ServerDownPriorityMutex.Unlock()
 	if err != nil {
 		log.DebugF("Error choosing fastest: %v\n", err)

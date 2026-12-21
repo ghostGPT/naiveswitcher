@@ -81,7 +81,6 @@ type GlobalState struct {
 	AppContext              context.Context // 应用程序上下文，用于控制进程启动
 	StartTime               int64           // 启动时间戳
 	Switching               int32           // 切换中标志，使用 atomic 操作
-	Checking                int32           // 更新检查中标志，使用 atomic 操作
 	health                  healthState
 	naiveUpdate             naiveUpdateState
 }

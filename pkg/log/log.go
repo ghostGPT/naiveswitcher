@@ -3,6 +3,7 @@ package log
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,15 +36,16 @@ func DebugF(format string, args ...interface{}) {
 
 func WriteLog(w io.Writer) error {
 	logRWMutex.RLock()
-	defer logRWMutex.RUnlock()
-	// Oldest first: after wrapping, the oldest entry is at logIndex.
+	var lines []string
 	if logWrapped {
-		for _, line := range logCache[logIndex:] {
-			fmt.Fprintln(w, line)
-		}
+		lines = slices.Clone(logCache[logIndex:])
 	}
-	for _, line := range logCache[:logIndex] {
-		fmt.Fprintln(w, line)
+	lines = append(lines, logCache[:logIndex]...)
+	logRWMutex.RUnlock()
+	for _, line := range lines {
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return err
+		}
 	}
 	return nil
 }

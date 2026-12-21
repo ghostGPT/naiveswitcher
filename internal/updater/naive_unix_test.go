@@ -61,7 +61,7 @@ func exists(name string) bool {
 
 func TestManualUpgradeRestartsOnNewNaiveAndKeepsPrevious(t *testing.T) {
 	state := upgradeFixture(t)
-	downloadNaive = func(context.Context, string) (string, error) {
+	downloadNaive = func(context.Context, *github.NaiveRelease) (string, error) {
 		return "naiveproxy-v1.1.0-1-test", os.WriteFile(filepath.Join(common.BasePath, "naiveproxy-v1.1.0-1-test"), []byte(runningScript), 0o755)
 	}
 	tag, err := UpgradeNaive(context.Background(), state)
@@ -84,12 +84,15 @@ func TestManualUpgradeRestartsOnNewNaiveAndKeepsPrevious(t *testing.T) {
 
 func TestManualUpgradeRestoresPreviousWhenNewNaiveFailsToStart(t *testing.T) {
 	state := upgradeFixture(t)
-	downloadNaive = func(context.Context, string) (string, error) {
+	downloadNaive = func(context.Context, *github.NaiveRelease) (string, error) {
 		// Not executable: starting it fails.
 		return "naiveproxy-v1.1.0-1-test", os.WriteFile(filepath.Join(common.BasePath, "naiveproxy-v1.1.0-1-test"), []byte(runningScript), 0o644)
 	}
 	if _, err := UpgradeNaive(context.Background(), state); err == nil {
 		t.Fatal("expected start failure")
+	}
+	if exists("naiveproxy-v1.1.0-1-test") {
+		t.Fatal("failed upgrade would be reselected on restart")
 	}
 	if common.GetNaive() != "naiveproxy-v1.0.0-1-test" || !state.IsNaiveRunning() || filepath.Base(state.NaiveCmd.Path) != "naiveproxy-v1.0.0-1-test" {
 		t.Fatalf("previous naive not restored: naive=%s running=%v", common.GetNaive(), state.IsNaiveRunning())
@@ -102,7 +105,7 @@ func TestManualUpgradeRestoresPreviousWhenNewNaiveFailsToStart(t *testing.T) {
 func TestManualUpgradeLeavesProcessAloneWhenUpToDateOrDownloadFails(t *testing.T) {
 	state := upgradeFixture(t)
 	pid := state.NaiveCmd.Process.Pid
-	downloadNaive = func(context.Context, string) (string, error) { return "", errors.New("network down") }
+	downloadNaive = func(context.Context, *github.NaiveRelease) (string, error) { return "", errors.New("network down") }
 	if _, err := UpgradeNaive(context.Background(), state); err == nil {
 		t.Fatal("expected download failure")
 	}
@@ -121,7 +124,7 @@ func TestManualUpgradeWithoutRunningNodeOnlyInstalls(t *testing.T) {
 	stopNaiveLocked(state)
 	state.NaiveCmdLock.Unlock()
 	state.SetCurrentServer("")
-	downloadNaive = func(context.Context, string) (string, error) {
+	downloadNaive = func(context.Context, *github.NaiveRelease) (string, error) {
 		return "naiveproxy-v1.1.0-1-test", os.WriteFile(filepath.Join(common.BasePath, "naiveproxy-v1.1.0-1-test"), []byte(runningScript), 0o755)
 	}
 	if tag, err := UpgradeNaive(context.Background(), state); err != nil || tag != "v1.1.0-1" {

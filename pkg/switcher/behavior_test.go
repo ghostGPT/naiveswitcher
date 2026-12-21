@@ -120,3 +120,22 @@ func TestMonitorRetriesRecentFailuresWithoutNewTraffic(t *testing.T) {
 		t.Fatal("recent failure retry required new traffic")
 	}
 }
+
+func TestStatusCanReadPriorityDuringProbe(t *testing.T) {
+	state := &types.GlobalState{ServerDownPriority: make(map[string]int)}
+	prev := subscription.ProbeNode
+	defer func() { subscription.ProbeNode = prev }()
+	subscription.ProbeNode = func(context.Context, *url.URL) error {
+		if !state.ServerDownPriorityMutex.TryRLock() {
+			t.Error("status blocked by probe")
+		} else {
+			state.ServerDownPriorityMutex.RUnlock()
+		}
+		return context.Canceled
+	}
+	const node = "https://127.0.0.1:8100"
+	_, _ = HandleSwitch(state, &config.Config{}, []string{node}, node)
+	if state.ServerDownPriority["127.0.0.1:8100"] != 1 {
+		t.Fatal(state.ServerDownPriority)
+	}
+}

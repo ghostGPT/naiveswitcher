@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -145,5 +146,76 @@ func TestProbeTunnelsThroughNodeWithCredentials(t *testing.T) {
 	useLocalProbe(t, target, "/cover-page")
 	if err := ProbeNode(context.Background(), node); err == nil {
 		t.Fatal("a non-204 response must fail the probe")
+	}
+}
+
+func TestSubscriptionMetadataAndInvalidEntries(t *testing.T) {
+	const authority = "u:~@host.example:8443"
+	valid := "http2://" + base64.StdEncoding.EncodeToString([]byte(authority)) + "?peer=host.example&padding=1#node"
+	for _, line := range []string{valid, valid + "\nhttp2://" + base64.StdEncoding.EncodeToString([]byte("user:secret@host:99999")), "https://", "http2://invalid%"} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, base64.StdEncoding.EncodeToString([]byte(line)))
+		}))
+		nodes, err := Subscription(s.URL)
+		s.Close()
+		if line == valid {
+			if err != nil || len(nodes) != 1 || nodes[0] != "https://"+authority {
+				t.Fatalf("valid subscription: %v %v", nodes, err)
+			}
+		} else if err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("bad entry: %v", err)
+		}
+	}
+}
+
+func TestSameHostPortsAreProbedIndependently(t *testing.T) {
+	var calls atomic.Int32
+	stubProbe(t, func(u *url.URL) error {
+		calls.Add(1)
+		if u.Port() == "8100" {
+			return errors.New("offline")
+		}
+		return nil
+	})
+	const dead = "https://127.0.0.1:8100"
+	const alive = "https://127.0.0.1:8101"
+	got, err := Fastest([]string{dead, dead, alive}, map[string]int{}, dead)
+	if err != nil || got != alive || calls.Load() != 2 {
+		t.Fatalf("got %q, %v, calls=%d", got, err, calls.Load())
+	}
+}
+
+func TestProbesBoundedAndCanceledOnEarlySelection(t *testing.T) {
+	var nodes []string
+	for i := 0; i < 100; i++ {
+		nodes = append(nodes, fmt.Sprintf("https://127.0.0.1:%d", 8000+i))
+	}
+	var active, started atomic.Int32
+	ready := make(chan struct{})
+	prev := ProbeNode
+	defer func() { ProbeNode = prev }()
+	ProbeNode = func(ctx context.Context, u *url.URL) error {
+		if active.Add(1) > maxConcurrentProbes {
+			t.Error("too many concurrent probes")
+		}
+		defer active.Add(-1)
+		n := started.Add(1)
+		if n == maxConcurrentProbes {
+			close(ready)
+		}
+		if n <= 3 {
+			select {
+			case <-ready:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	_, err := Fastest(nodes, nil, "")
+	if err != nil || active.Load() != 0 || started.Load() > maxConcurrentProbes+2 {
+		t.Fatalf("err=%v active=%d started=%d", err, active.Load(), started.Load())
 	}
 }

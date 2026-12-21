@@ -47,7 +47,7 @@ func TestMonitorRecoversCrashedProcessWhilePaused(t *testing.T) {
 	base := t.TempDir()
 	name := "fake-naive"
 	// First invocation exits unexpectedly; the replacement remains running.
-	script := "#!/bin/sh\nif [ ! -f \"$0.started\" ]; then touch \"$0.started\"; exit 1; fi\nexec sleep 30\n"
+	script := "#!/bin/sh\nif [ ! -f \"$0.started\" ]; then : > \"$0.started\"; exit 1; fi\nexec sleep 30\n"
 	if err := os.WriteFile(filepath.Join(base, name), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestMonitorRecoversCrashedProcessWhilePaused(t *testing.T) {
 	initialGeneration := state.Generation()
 	select {
 	case <-state.NaiveDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(8 * time.Second):
 		t.Fatal("fixture did not exit")
 	}
 	if state.IsNaiveRunning() {

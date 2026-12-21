@@ -234,3 +234,18 @@ func TestNaiveUpdateRunsInBackgroundOneAtATime(t *testing.T) {
 		t.Fatalf("non-JSON click = %d", w.Code)
 	}
 }
+
+func TestFailedSubscriptionKeepsPool(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusOK} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+		defer server.Close()
+		const old = "https://user:secret@127.0.0.1:443"
+		state := &types.GlobalState{HostUrls: []string{old}}
+		w := httptest.NewRecorder()
+		handleSubscription(state, &config.Config{SubscribeURL: server.URL + "/secret"}, w, httptest.NewRequest("GET", "/s", nil))
+		_, nodes := state.Servers()
+		if w.Code != http.StatusBadGateway || len(nodes) != 1 || nodes[0] != old || strings.Contains(w.Body.String(), "secret") {
+			t.Fatalf("HTTP %d pool size=%d response=%s", w.Code, len(nodes), w.Body)
+		}
+	}
+}

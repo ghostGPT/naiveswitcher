@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"math/rand"
 	"mime"
 	"net/http"
 	"runtime"
@@ -78,16 +77,17 @@ func ServeWeb(state *types.GlobalState, config *config.Config, doSwitch chan<- t
 	http.ListenAndServe(config.WebPort, nil)
 }
 
-func handleSubscription(state *types.GlobalState, config *config.Config, w http.ResponseWriter, _ *http.Request) {
+func handleSubscription(state *types.GlobalState, config *config.Config, w http.ResponseWriter, r *http.Request) {
 	newHostUrls, err := subscription.Subscription(config.SubscribeURL)
 	if err != nil {
-		w.Write([]byte(err.Error() + "\n"))
+		w.WriteHeader(http.StatusBadGateway)
+		w.Write([]byte(redact.Text(err.Error()) + "\n"))
 	} else {
 		state.SetServers(newHostUrls)
 	}
 	_, servers := state.Servers()
 	w.Write([]byte(fmt.Sprintf("%d servers in pool\n", len(servers))))
-	hostIps := util.BatchLookupURLsIP(servers)
+	hostIps := util.BatchLookupURLsIP(r.Context(), servers)
 
 	for host, ips := range hostIps {
 		w.Write([]byte(fmt.Sprintf("%s: %+v\n", redact.Host(host), ips.IPs)))
@@ -101,34 +101,34 @@ func handleSubscription(state *types.GlobalState, config *config.Config, w http.
 	}
 }
 
-func handlePing(state *types.GlobalState, w http.ResponseWriter, _ *http.Request) {
+func handlePing(state *types.GlobalState, w http.ResponseWriter, r *http.Request) {
 	_, servers := state.Servers()
-	hostIps := util.BatchLookupURLsIP(servers)
+	hostIps := util.BatchLookupURLsIP(r.Context(), servers)
 	uniqueIps := util.UniqueIPs(hostIps)
-	uniqueHosts := make(map[string]struct{})
-	for _, hosts := range uniqueIps {
-		uniqueHosts[hosts[rand.Intn(len(hosts))]] = struct{}{}
-	}
-	sb := new(strings.Builder)
-	var sbMutex sync.Mutex
-	wg := new(sync.WaitGroup)
-	wg.Add(len(uniqueHosts))
-	for host := range uniqueHosts {
-		go func(host string) {
-			defer wg.Done()
-			p, pingErr := proping.NewPinger(host)
-			if pingErr == nil {
-				p.Timeout = time.Second * 10
-				pingErr = p.Run()
-			}
-			var avg time.Duration
-			if p != nil {
-				avg = p.Statistics().AvgRtt
-			}
-			sbMutex.Lock()
-			sb.WriteString(redact.Text(fmt.Sprintf("%s, avg: %v, err: %v\n", redact.Host(host), avg, pingErr)))
-			sbMutex.Unlock()
-		}(host)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	var sb strings.Builder
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 16)
+ping:
+	for ip, hosts := range uniqueIps {
+		select {
+		case <-ctx.Done():
+			break ping
+		case slots <- struct{}{}:
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			p := proping.New(ip)
+			p.Count = 3
+			p.Timeout = 3 * time.Second
+			pingErr := p.RunWithContext(ctx)
+			avg := p.Statistics().AvgRtt
+			mu.Lock()
+			fmt.Fprintf(&sb, "%s, avg: %v, err: %v\n", redact.Host(hosts[0]), avg, pingErr)
+			mu.Unlock()
+		})
 	}
 	wg.Wait()
 	w.Write([]byte(sb.String()))
@@ -218,7 +218,7 @@ func handleStatusAPI(state *types.GlobalState, config *config.Config, w http.Res
 	state.ServerDownPriorityMutex.RLock()
 	downStatsCopy := make(map[string]int, len(state.ServerDownPriority))
 	for host, v := range state.ServerDownPriority {
-		downStatsCopy[redact.Host(host)] += v
+		downStatsCopy[redact.Server("https://"+host)] += v
 	}
 	state.ServerDownPriorityMutex.RUnlock()
 
@@ -337,7 +337,10 @@ func handleUpdateAPI(doCheckUpdate chan<- struct{}, w http.ResponseWriter, r *ht
 		return
 	}
 
-	doCheckUpdate <- struct{}{}
+	select {
+	case doCheckUpdate <- struct{}{}:
+	default: // A request is already queued.
+	}
 
 	writeJSONSuccess(w, map[string]interface{}{
 		"message": "Update check triggered",
