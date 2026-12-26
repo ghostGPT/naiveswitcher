@@ -207,3 +207,23 @@ func TestSharedSOCKSListenerCloseCancelsUpstream(t *testing.T) {
 		t.Fatal("listener close retained upstream TCP connection")
 	}
 }
+
+func TestIPv6EmptyConnectReplyAcrossReads(t *testing.T) {
+	r, w := net.Pipe()
+	defer r.Close()
+	defer w.Close()
+	c := &socksTCPConn{Conn: w}
+	go io.Copy(io.Discard, r)
+	for _, b := range emptyIPv6Reply {
+		if _, err := c.Write([]byte{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !isServerDown(24, c.response[:]) || isServerDown(12, c.response[:]) || isServerDown(25, c.response[:]) {
+		t.Fatal("misclassified empty IPv6 response")
+	}
+	c.response[21] = 1
+	if isServerDown(24, c.response[:]) {
+		t.Fatal("a real IPv6 bind address is not an empty response")
+	}
+}

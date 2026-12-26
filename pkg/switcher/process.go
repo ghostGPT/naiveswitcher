@@ -8,6 +8,7 @@ import (
 	"naiveswitcher/pkg/common"
 	"naiveswitcher/pkg/log"
 	"naiveswitcher/pkg/naive"
+	"naiveswitcher/pkg/redact"
 )
 
 // StopNaive 安全地停止 naive 进程（需要外部已获取锁）
@@ -58,7 +59,7 @@ func startNaiveUnsafe(state *types.GlobalState, targetServer string) error {
 		state.NaiveCmd = nil
 		return err
 	}
-	log.DebugF("Successfully started naive process (PID: %d) for server: %s\n", state.NaiveCmd.Process.Pid, targetServer)
+	log.DebugF("Successfully started naive process (PID: %d) for server: %s\n", state.NaiveCmd.Process.Pid, redact.Server(targetServer))
 	state.SetCurrentServer(targetServer)
 	return nil
 }
@@ -106,7 +107,7 @@ func ProcessSelectRequest(state *types.GlobalState, req types.SwitchRequest) err
 		return errors.New("already connected to target server")
 	}
 
-	log.DebugF("Switching to selected server: %s\n", req.TargetServer)
+	log.DebugF("Switching to selected server: %s\n", redact.Server(req.TargetServer))
 
 	if err := RestartNaive(state, req.TargetServer); err != nil {
 		return err

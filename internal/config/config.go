@@ -3,6 +3,9 @@ package config
 import (
 	"flag"
 	"fmt"
+	"net"
+	"net/netip"
+	"strings"
 )
 
 // MaxNaiveConcurrency 限制并发隧道连接数，过多只会放大流量特征和服务端负载。
@@ -34,9 +37,9 @@ func (c *Config) ParseFlags() bool {
 	var showVersion bool
 
 	flag.StringVar(&c.SubscribeURL, "s", "https://example.com/sublink", "Subscribe to a URL")
-	flag.StringVar(&c.ListenPort, "l", "0.0.0.0:1080", "Listen port")
-	flag.StringVar(&c.WebPort, "w", "0.0.0.0:1081", "Web port")
-	flag.StringVar(&c.DNSResolverIP, "r", "1.0.0.1:53", "DNS resolver IP")
+	flag.StringVar(&c.ListenPort, "l", ":1080", "Listen port")
+	flag.StringVar(&c.WebPort, "w", ":1081", "Web port")
+	flag.StringVar(&c.DNSResolverIP, "r", "", "DNS resolver IP or [IPv6]:port (default: system)")
 	flag.IntVar(&c.AutoSwitchDuration, "a", 30, "Auto switch fastest duration (minutes)")
 	flag.StringVar(&c.BootstrapNode, "b", "", "Bootup node (default naive node https://a:b@domain:port)")
 	flag.StringVar(&c.UpdateRepo, "u", "ghostGPT/naiveswitcher", "GitHub repository for self-update (owner/repo)")
@@ -53,6 +56,18 @@ func (c *Config) ParseFlags() bool {
 }
 
 func (c *Config) Validate() error {
+	if value := c.DNSResolverIP; value != "" {
+		host := value
+		if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
+			host = value[1 : len(value)-1]
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			c.DNSResolverIP = net.JoinHostPort(ip.String(), "53")
+		} else if addr, err := netip.ParseAddrPort(value); err != nil || addr.Port() == 0 {
+			return fmt.Errorf("DNS resolver must be an IP, IPv4:port or [IPv6]:port")
+		}
+	}
+
 	if c.SubscribeURL == "" {
 		return fmt.Errorf("please provide a subscribe URL")
 	}

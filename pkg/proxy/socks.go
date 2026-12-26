@@ -125,7 +125,7 @@ type socksTCPConn struct {
 	net.Conn
 	prefix        []byte
 	greetingBytes int
-	response      [12]byte
+	response      [len(emptyIPv6Reply)]byte
 	responseN     int
 }
 
@@ -139,6 +139,9 @@ func (c *socksTCPConn) Read(p []byte) (int, error) {
 }
 
 func (c *socksTCPConn) Write(p []byte) (int, error) {
+	// io.Copy counts the greeting even though it was already sent to the
+	// client. Capture the same wire bytes regardless of TCP read boundaries.
+	c.responseN += copy(c.response[c.responseN:], p)
 	skipped := 0
 	for c.greetingBytes < 2 && skipped < len(p) {
 		if p[skipped] != []byte{5, 0}[c.greetingBytes] {
@@ -150,9 +153,6 @@ func (c *socksTCPConn) Write(p []byte) (int, error) {
 	if skipped == len(p) {
 		return skipped, nil
 	}
-	// Keep the CONNECT reply independent of TCP read boundaries for the
-	// switcher's existing empty-response failure detection.
-	c.responseN += copy(c.response[c.responseN:], p[skipped:])
 	n, err := c.Conn.Write(p[skipped:])
 	return skipped + n, err
 }

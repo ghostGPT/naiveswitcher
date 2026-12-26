@@ -10,3 +10,12 @@ func TestValidateNaiveConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSOverrides(t *testing.T) {
+	for input, want := range map[string]string{"": "", "::1": "[::1]:53", "[::1]": "[::1]:53", "[::1]:8853": "[::1]:8853", "127.0.0.1": "127.0.0.1:53", "[::1]:0": "invalid", "[::1": "invalid"} {
+		c := &Config{SubscribeURL: "https://example.com", AutoSwitchDuration: 30, NaiveConcurrency: 1, DNSResolverIP: input}
+		if err := c.Validate(); (err != nil) != (want == "invalid") || err == nil && c.DNSResolverIP != want {
+			t.Errorf("%q got %q %v", input, c.DNSResolverIP, err)
+		}
+	}
+}

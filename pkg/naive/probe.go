@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/url"
 	"time"
+
+	"naiveswitcher/pkg/common"
 )
 
 // WithProbe runs one short-lived, single-tunnel NaiveProxy. It never touches
@@ -16,7 +18,7 @@ func WithProbe(parent context.Context, node string, request func(context.Context
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	l, err := net.Listen("tcp", net.JoinHostPort(common.LoopbackHost(), "0"))
 	if err != nil {
 		return err
 	}
@@ -35,7 +37,9 @@ func WithProbe(parent context.Context, node string, request func(context.Context
 	// then require confirmation from this child that its bind succeeded.
 	ready := make(chan struct{})
 	cmd.Args = append(cmd.Args, "--log")
-	cmd.Stderr = &listenWatcher{marker: []byte("Listening on socks://" + addr + "\n"), ready: ready}
+	// Chromium versions log IPv6 as either ::1:port or [::1]:port.
+	host, port, _ := net.SplitHostPort(addr)
+	cmd.Stderr = &listenWatcher{marker: []byte("Listening on socks://" + addr + "\n"), alternate: []byte("Listening on socks://" + host + ":" + port + "\n"), ready: ready}
 	cmd.WaitDelay = 250 * time.Millisecond
 	if err := cmd.Start(); err != nil {
 		return err
@@ -61,9 +65,10 @@ func WithProbe(parent context.Context, node string, request func(context.Context
 // Only retain enough of stderr to match a split startup message. Never log
 // the child's output because it can contain node information.
 type listenWatcher struct {
-	marker []byte
-	ready  chan struct{}
-	tail   []byte
+	marker    []byte
+	alternate []byte
+	ready     chan struct{}
+	tail      []byte
 }
 
 func (w *listenWatcher) Write(p []byte) (int, error) {
@@ -71,7 +76,7 @@ func (w *listenWatcher) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	w.tail = append(w.tail, bytes.ReplaceAll(p, []byte("\r"), nil)...)
-	if bytes.Contains(w.tail, w.marker) {
+	if bytes.Contains(w.tail, w.marker) || (len(w.alternate) > 0 && bytes.Contains(w.tail, w.alternate)) {
 		close(w.ready)
 		w.ready = nil
 		w.tail = nil

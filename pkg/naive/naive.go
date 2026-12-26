@@ -29,7 +29,7 @@ func Init() error {
 // naive version: naiveproxy-v130.0.6723.40-5-mac-x64
 func NaiveCmd(state *types.GlobalState, proxy string) (*exec.Cmd, context.CancelFunc, error) {
 	ctx, cancel := context.WithCancel(state.AppContext)
-	cmd, err := newCommand(ctx, common.UpstreamListenPort, proxy, common.NaiveConcurrency)
+	cmd, err := newCommand(ctx, common.UpstreamListenPort(), proxy, common.NaiveConcurrency)
 	if err != nil {
 		cancel()
 		return nil, nil, err
@@ -45,7 +45,15 @@ func newCommand(ctx context.Context, listen, proxy string, concurrency int) (*ex
 	if proxy == "" {
 		return nil, errors.New("no proxy found")
 	}
-	cmd := exec.CommandContext(ctx, filepath.Join(common.BasePath, version), naiveArgs(listen, proxy, concurrency)...)
+	target, rule, err := proxyTarget(proxy)
+	if err != nil {
+		return nil, err
+	}
+	args := naiveArgs(listen, target, concurrency)
+	if rule != "" {
+		args = append(args, rule)
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(common.BasePath, version), args...)
 	cmd.SysProcAttr = getSysProcAttr()
 	return cmd, nil
 }

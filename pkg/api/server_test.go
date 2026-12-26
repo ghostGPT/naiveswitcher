@@ -249,3 +249,33 @@ func TestFailedSubscriptionKeepsPool(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusAndManualSelectionDistinguishAddresses(t *testing.T) {
+	nodes := []string{"https://u:secret@[2001:db8::1]:8443?peer=hk.private.test", "https://u:secret@[2001:db8::2]:8443?peer=hk.private.test", "https://u:secret@192.0.2.1:8443?peer=hk.private.test"}
+	state := &types.GlobalState{StartTime: time.Now().Unix(), ServerDownPriority: map[string]int{
+		"[2001:db8::1]:8443?peer=hk.private.test": 2,
+		"[2001:db8::2]:8443?peer=hk.private.test": 1,
+	}}
+	state.SetServers(nodes)
+	state.SetCurrentServer(nodes[0])
+	w := httptest.NewRecorder()
+	handleStatusAPI(state, &config.Config{}, w, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	body := w.Body.String()
+	for _, secret := range []string{"private", "secret", "2001:db8", "192.0.2.1"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("unmasked status: %s", body)
+		}
+	}
+	names := make(map[string]bool)
+	for i, raw := range nodes {
+		view := newServerView(raw)
+		family := "IPv6"
+		if i == 2 {
+			family = "IPv4"
+		}
+		if names[view.Name] || !strings.Contains(view.Name, family) || !strings.Contains(body, view.Name) || findServer(state, view.ID) != raw {
+			t.Fatalf("indistinguishable candidate %+v in %s", view, body)
+		}
+		names[view.Name] = true
+	}
+}

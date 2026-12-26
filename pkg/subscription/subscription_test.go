@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -87,9 +89,9 @@ func TestPeriodicSelectionReplacesUnreachableCurrentNode(t *testing.T) {
 	}
 }
 
-// connectProxy is a minimal proxy that, like forwardproxy, requires
+// connectHandler is a minimal proxy that, like forwardproxy, requires
 // Basic credentials on CONNECT.
-func connectProxy(t *testing.T, wantAuth, targetAddr string, connects *atomic.Int32) *httptest.Server {
+func connectHandler(wantAuth, targetAddr string, connects *atomic.Int32) http.Handler {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			http.NotFound(w, r) // cover site: what fetching a path from the node returns
@@ -120,6 +122,11 @@ func connectProxy(t *testing.T, wantAuth, targetAddr string, connects *atomic.In
 		io.Copy(conn, upstream)
 		conn.Close()
 	})
+	return handler
+}
+
+func connectProxy(t *testing.T, wantAuth, targetAddr string, connects *atomic.Int32) *httptest.Server {
+	handler := connectHandler(wantAuth, targetAddr, connects)
 	var proxy *httptest.Server
 	if runtime.GOOS == "linux" {
 		proxy = httptest.NewTLSServer(handler)
@@ -292,7 +299,7 @@ func TestProbeProcessesIsolatedAndReapedOnCancel(t *testing.T) {
 		select {
 		case endpoint := <-ready:
 			password, ok := endpoint.User.Password()
-			if endpoint.Hostname() != "127.0.0.1" || endpoint.Host == common.UpstreamListenPort || addresses[endpoint.Host] || !ok || password == "" || passwords[password] {
+			if endpoint.Hostname() != common.LoopbackHost() || endpoint.Host == common.UpstreamListenPort() || addresses[endpoint.Host] || !ok || password == "" || passwords[password] {
 				t.Error("probe must have a distinct protected loopback listener")
 			}
 			addresses[endpoint.Host] = true
@@ -396,4 +403,127 @@ func TestProbeRoundStopsAfterTwentySeconds(t *testing.T) {
 			t.Fatalf("duration=%v attempts=%d err=%v", time.Since(start), attempts.Load(), err)
 		}
 	})
+}
+
+func TestIPv6SubscriptionAndPeer(t *testing.T) {
+	encode := func(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
+	body := encode("http2://" + encode("u:p@[2001:db8::1]:8443") + "?peer=node.example&padding=1#IPv6\nhttp2://" + encode("u:p@[::1]:443") + "?peer=::1")
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) }))
+	defer s.Close()
+	nodes, err := Subscription(s.URL)
+	if err != nil || len(nodes) != 2 || nodes[0] != "https://u:p@[2001:db8::1]:8443?peer=node.example" || nodes[1] != "https://u:p@[::1]:443" {
+		t.Fatalf("nodes=%v err=%v", nodes, err)
+	}
+}
+
+func TestOfficialIPv6PinnedProbe(t *testing.T) {
+	useNaive(t)
+	loop := func(handler http.Handler, tls bool) *httptest.Server {
+		l, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skip(err)
+		}
+		s := httptest.NewUnstartedServer(handler)
+		s.Listener.Close()
+		s.Listener = l
+		if tls {
+			s.StartTLS()
+		} else {
+			s.Start()
+		}
+		t.Cleanup(s.Close)
+		return s
+	}
+	origin := loop(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }), true)
+	var connects atomic.Int32
+	proxy := loop(connectHandler("user:demo", origin.Listener.Addr().String(), &connects), false)
+	node, _ := url.Parse(proxy.URL + "?peer=pinned.invalid")
+	node.User = url.UserPassword("user", "demo")
+	useLocalProbe(t, origin, "/probe")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := ProbeNode(ctx, node); err != nil || connects.Load() == 0 {
+		t.Fatalf("IPv6 probe: %v, connections=%d", err, connects.Load())
+	}
+}
+
+// The child uses the OS trust store on macOS. Observe its actual TLS
+// ClientHello and require rejection of the untrusted loopback certificate.
+func TestOfficialIPv6PinnedSNI(t *testing.T) {
+	useNaive(t)
+	l, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	names := make(chan string, 1)
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("untrusted TLS proxy received an HTTP request")
+	}))
+	proxy.Listener.Close()
+	proxy.Listener = l
+	proxy.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		select {
+		case names <- hello.ServerName:
+		default:
+		}
+		return nil, nil
+	}}
+	proxy.StartTLS()
+	defer proxy.Close()
+	node, _ := url.Parse(proxy.URL + "?peer=pinned.invalid")
+	node.User = url.UserPassword("user", "demo")
+	useLocalProbe(t, proxy, "/probe")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := ProbeNode(ctx, node); err == nil {
+		t.Fatal("expected certificate verification to fail")
+	}
+	select {
+	case name := <-names:
+		if name != "pinned.invalid" {
+			t.Fatalf("unexpected SNI %q", name)
+		}
+	default:
+		t.Fatal("no TLS ClientHello received over IPv6")
+	}
+}
+
+func TestOfficialDualStackProbesBothIPsAtSamePort(t *testing.T) {
+	useNaive(t)
+	l6, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer l6.Close()
+	_, port, _ := net.SplitHostPort(l6.Addr().String())
+	l4, err := net.Listen("tcp4", "127.0.0.1:"+port)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer l4.Close()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	defer origin.Close()
+	useLocalProbe(t, origin, "/probe")
+	var counts [2]atomic.Int32
+	for i, l := range []net.Listener{l6, l4} {
+		s := httptest.NewUnstartedServer(connectHandler("user:demo", origin.Listener.Addr().String(), &counts[i]))
+		s.Listener.Close()
+		s.Listener = l
+		s.Start()
+		defer s.Close()
+	}
+	nodes, err := resolveCandidates(t.Context(), []string{"http://user:demo@dual.invalid:" + port}, nil,
+		func(_ context.Context, network, _ string) ([]netip.Addr, error) {
+			if network == "ip6" {
+				return []netip.Addr{netip.IPv6Loopback()}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		})
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("expansion %v, %v", nodes, err)
+	}
+	winner, err := FastestContext(t.Context(), nodes, nil, "", "")
+	if err != nil || (winner != nodes[0] && winner != nodes[1]) || counts[0].Load() == 0 || counts[1].Load() == 0 {
+		t.Fatalf("dual-stack probes v6=%d v4=%d winner=%s err=%v", counts[0].Load(), counts[1].Load(), winner, err)
+	}
 }

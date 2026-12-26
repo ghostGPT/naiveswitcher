@@ -98,18 +98,17 @@ func processRequest(state *types.GlobalState, cfg *config.Config, req types.Swit
 	case "select":
 		return ProcessSelectRequest(state, req)
 	case "avoid", "avoid_auto":
-		servers, err = HandleSwitch(state, cfg, servers, req.AvoidServer)
+		_, err = HandleSwitch(state, cfg, servers, req.AvoidServer)
 	case "auto":
-		servers, err = handleSwitch(state, cfg, servers, "", true)
+		_, err = handleSwitch(state, cfg, servers, "", true)
 	case "recover":
-		servers, err = HandleSwitch(state, cfg, servers, "")
+		_, err = HandleSwitch(state, cfg, servers, "")
 	default:
 		return fmt.Errorf("unknown switch type: %s", req.Type)
 	}
 	if err != nil {
 		return err
 	}
-	state.SetServers(servers)
 	if req.Type == "avoid" {
 		state.AutoSwitchMutex.Lock()
 		state.LockedServer = state.CurrentServer()
@@ -162,7 +161,10 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 			log.DebugF("Error parsing dead server URL: %v\n", err)
 		} else {
 			state.ServerDownPriorityMutex.Lock()
-			state.ServerDownPriority[u.Host]++
+			if state.ServerDownPriority == nil {
+				state.ServerDownPriority = make(map[string]int)
+			}
+			state.ServerDownPriority[subscription.PriorityKey(u)]++
 			state.ServerDownPriorityMutex.Unlock()
 		}
 	}
@@ -172,10 +174,17 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	hostUrls, err := subscription.SubscriptionContext(ctx, cfg.SubscribeURL)
+	sources, err := subscription.SubscriptionContext(ctx, cfg.SubscribeURL)
 	if err != nil {
 		log.DebugF("Error updating subscription: %v\n", err)
-		hostUrls = oldHostUrls
+		sources = state.ServerSources()
+		if len(sources) == 0 {
+			sources = oldHostUrls
+		}
+	}
+	hostUrls, err := subscription.ResolveCandidates(ctx, sources, oldHostUrls)
+	if err != nil {
+		return oldHostUrls, err
 	}
 
 	// Switcher serializes writes. Status readers can use the previous snapshot during probes.
@@ -195,16 +204,11 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 		return oldHostUrls, err
 	}
 
-	if state.CurrentServer() == newFastestUrl && state.IsNaiveRunning() {
-		return hostUrls, nil
+	if state.CurrentServer() != newFastestUrl || !state.IsNaiveRunning() {
+		if err := RestartNaive(state, newFastestUrl); err != nil {
+			return oldHostUrls, err
+		}
 	}
-
-	log.DebugF("Fastest: %s\n", newFastestUrl)
-
-	// 重启到新服务器
-	if err := RestartNaive(state, newFastestUrl); err != nil {
-		return oldHostUrls, err
-	}
-
+	state.SetServerPool(sources, hostUrls)
 	return hostUrls, nil
 }

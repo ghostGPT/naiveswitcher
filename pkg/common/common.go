@@ -29,10 +29,6 @@ func SetNaive(version string) {
 	naiveMutex.Unlock()
 }
 
-const (
-	UpstreamListenPort = "127.0.0.1:10790"
-)
-
 func Init() {
 	ex, err := os.Executable()
 	if err != nil {

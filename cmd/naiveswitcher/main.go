@@ -4,7 +4,6 @@ import (
 	"context"
 	"flag"
 	"net"
-	"net/http"
 	"strings"
 	"time"
 
@@ -21,32 +20,16 @@ import (
 	"naiveswitcher/pkg/switcher"
 )
 
-const (
-	dnsResolverProto     = "udp" // Protocol to use for the DNS resolver
-	dnsResolverTimeoutMs = 5000  // Timeout (ms) for the DNS resolver (optional)
-)
-
 var (
 	version string = "888.888.888"
 	cfg            = config.NewConfig(version)
 )
 
-func init() {
-	dialer := &net.Dialer{
-		Resolver: &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-				d := net.Dialer{
-					Timeout: time.Duration(dnsResolverTimeoutMs) * time.Millisecond,
-				}
-				return d.DialContext(ctx, dnsResolverProto, cfg.DNSResolverIP)
-			},
-		},
-	}
-	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialer.DialContext(ctx, network, addr)
-	}
-	http.DefaultTransport.(*http.Transport).DialContext = dialContext
+func dnsResolver(address string) *net.Resolver {
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		// Respect TCP retry after a truncated UDP reply.
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, address)
+	}}
 }
 
 func main() {
@@ -79,6 +62,9 @@ func main() {
 		println(err.Error())
 		return
 	}
+	if cfg.DNSResolverIP != "" {
+		net.DefaultResolver = dnsResolver(cfg.DNSResolverIP)
+	}
 	common.NaiveConcurrency = cfg.NaiveConcurrency
 
 	// 尝试加载持久化状态
@@ -104,9 +90,7 @@ func main() {
 	state.AutoSwitchMutex.RUnlock()
 
 	if paused && locked != "" {
-		if hostUrls, subErr := subscription.SubscriptionContext(ctx, cfg.SubscribeURL); subErr == nil {
-			state.SetServers(hostUrls)
-		} else {
+		if subErr := subscription.RefreshPool(ctx, state, cfg.SubscribeURL); subErr != nil {
 			log.DebugF("Error updating subscription: %v\n", subErr)
 		}
 		if restartErr := switcher.RestartNaive(state, locked); restartErr != nil {
@@ -116,11 +100,8 @@ func main() {
 		}
 	} else {
 		_, servers := state.Servers()
-		servers, err = switcher.HandleSwitch(state, cfg, servers, "")
-		if err != nil {
+		if _, err := switcher.HandleSwitch(state, cfg, servers, ""); err != nil {
 			log.DebugF("Bootstrap error: %v (will auto retry)\n", err)
-		} else {
-			state.SetServers(servers)
 		}
 	}
 

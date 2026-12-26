@@ -72,7 +72,8 @@ type GlobalState struct {
 	NaiveCmdLock            sync.Mutex
 	FastestUrl              string
 	HostUrls                []string
-	ServersMutex            sync.RWMutex // 保护 FastestUrl 和 HostUrls
+	serverSources           []string     // Original subscription, before resolving DNS pins.
+	ServersMutex            sync.RWMutex // 保护 FastestUrl、HostUrls 和 serverSources
 	ServerDownPriority      map[string]int
 	ServerDownPriorityMutex sync.RWMutex // 保护ServerDownPriority的并发访问
 	AutoSwitchPaused        bool
@@ -152,8 +153,19 @@ func (s *GlobalState) SetCurrentServer(server string) {
 }
 
 func (s *GlobalState) SetServers(servers []string) {
+	s.SetServerPool(servers, servers)
+}
+
+func (s *GlobalState) ServerSources() []string {
+	s.ServersMutex.RLock()
+	defer s.ServersMutex.RUnlock()
+	return append([]string(nil), s.serverSources...)
+}
+
+func (s *GlobalState) SetServerPool(sources, servers []string) {
 	redact.Register(servers...)
 	s.ServersMutex.Lock()
+	s.serverSources = append([]string(nil), sources...)
 	s.HostUrls = append([]string(nil), servers...)
 	s.ServersMutex.Unlock()
 }

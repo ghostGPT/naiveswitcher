@@ -51,3 +51,10 @@ func TestTextRedactsSubscriptionURL(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestPinnedCertificateNameIsMasked(t *testing.T) {
+	Register("https://u:p@[::1]:443?peer=node.private.example")
+	if strings.Contains(Text("node.private.example"), "private") {
+		t.Fatal("pinned hostname was not masked")
+	}
+}

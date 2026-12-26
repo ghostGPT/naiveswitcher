@@ -2,16 +2,14 @@ package subscription
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net/http"
+	"net/netip"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,9 +56,9 @@ func SubscriptionContext(parent context.Context, subscribeURL string) ([]string,
 			return nil, errors.New("invalid subscription entry")
 		}
 		// Standard base64 can contain '/', so split off metadata before parsing the decoded authority.
-		if i := strings.IndexAny(encoded, "?#"); i >= 0 {
-			encoded = encoded[:i]
-		}
+		encoded, _, _ = strings.Cut(encoded, "#")
+		encoded, metadata, _ := strings.Cut(encoded, "?")
+		peer := (&url.URL{RawQuery: metadata}).Query().Get("peer")
 		decoded, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
 			return nil, errors.New("invalid subscription encoding")
@@ -75,6 +73,16 @@ func SubscriptionContext(parent context.Context, subscribeURL string) ([]string,
 			if err != nil || port == 0 {
 				return nil, errors.New("invalid subscription port")
 			}
+		}
+		if strings.Contains(u.Hostname(), ":") || strings.HasPrefix(u.Host, "[") {
+			ip, err := netip.ParseAddr(u.Hostname())
+			if err != nil || !ip.Is6() || ip.Zone() != "" || !strings.HasPrefix(u.Host, "[") {
+				return nil, errors.New("invalid IPv6 subscription endpoint")
+			}
+		}
+		node, err = naive.WithPeer(u, peer)
+		if err != nil {
+			return nil, err
 		}
 		hostUrls = append(hostUrls, node)
 	}
@@ -154,11 +162,6 @@ const (
 // FastestContext probes the current node first on periodic checks. Recovery
 // can finish as soon as three healthy candidates have responded.
 func FastestContext(parent context.Context, hostUrls []string, serverPriority map[string]int, deadServer, current string) (string, error) {
-	type result struct {
-		node    *url.URL
-		err     error
-		elapsed time.Duration
-	}
 	ctx, cancel := context.WithTimeout(parent, roundTimeout)
 	deadline, _ := ctx.Deadline()
 	var wg sync.WaitGroup
@@ -166,7 +169,7 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 	// Different accounts or ports can share a hostname.
 	seen := make(map[string]bool)
 	hosts := make(map[string]bool)
-	var nodes []*url.URL
+	var nodes []*candidate
 	for _, raw := range hostUrls {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -174,49 +177,46 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 		if seen[raw] {
 			continue
 		}
-		u, err := url.Parse(raw)
-		if err != nil || u.Hostname() == "" {
+		c := parseCandidate(raw)
+		if c == nil {
 			continue
 		}
 		seen[raw] = true
-		hosts[u.Host] = true
-		nodes = append(nodes, u)
-		if raw == current {
-			nodes[0], nodes[len(nodes)-1] = u, nodes[0]
-		}
+		hosts[c.key] = true
+		nodes = append(nodes, c)
 	}
 	if len(nodes) == 0 {
 		return "", errors.New("no hosts")
 	}
-
-	// A slow prefix must not starve later entries on every bounded round.
-	candidates := nodes
-	if seen[current] {
-		candidates = nodes[1:]
-	}
-	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
-
-	results := make(chan result, maxConcurrentProbes)
+	active, failed := parseCandidate(current), parseCandidate(deadServer)
+	orderProbes(nodes, active, failed)
+	results := make(chan probeResult, maxConcurrentProbes)
 	probe := ProbeNode
-	var successes []result
+	var successes []probeResult
 	var currentLatency time.Duration
 	var currentHealthy bool
-	var running int
+	var running, pendingAlternates int
 	for len(nodes) > 0 || running > 0 {
 		// A node timer may fire just before the round timer with the same deadline.
 		for running < maxConcurrentProbes && len(nodes) > 0 && ctx.Err() == nil && time.Now().Before(deadline) {
 			u := nodes[0]
+			if current == "" && len(successes) >= 3 && !u.alternate(failed) {
+				break
+			}
+			if u.alternate(failed) {
+				pendingAlternates++
+			}
 			nodes = nodes[1:]
 			running++
 			wg.Go(func() {
 				nodeCtx, stop := context.WithTimeout(ctx, nodeProbeTimeout)
 				defer stop()
 				start := time.Now()
-				err := probe(nodeCtx, u)
+				err := probe(nodeCtx, u.node)
 				if err == nil {
 					err = nodeCtx.Err()
 				}
-				results <- result{u, err, time.Since(start)}
+				results <- probeResult{u, err, time.Since(start)}
 			})
 		}
 		if running == 0 {
@@ -224,15 +224,19 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 		}
 		res := <-results
 		running--
+		if res.alternate(failed) {
+			pendingAlternates--
+		}
 		if res.err != nil {
-			log.DebugF("check activity failed, host: %s, error: %v\n", redact.Server(res.node.String()), res.err)
+			log.DebugF("check activity failed, host: %s, error: %v\n", redact.Server(res.raw), res.err)
 			continue
 		}
 		successes = append(successes, res)
-		if res.node.String() == current {
+		if res.raw == current {
 			currentLatency, currentHealthy = res.elapsed, true
 		}
-		if current == "" && len(successes) >= 3 {
+		// Do not let unrelated fast probes cancel an in-flight alternate.
+		if res.alternate(failed) || current == "" && len(successes) >= 3 && pendingAlternates == 0 {
 			break
 		}
 	}
@@ -245,18 +249,10 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 		}
 		return "", errors.New("no valid hosts found")
 	}
-	slices.SortFunc(successes, func(a, b result) int {
-		if (a.node.String() == deadServer) != (b.node.String() == deadServer) {
-			if a.node.String() == deadServer {
-				return 1
-			}
-			return -1
-		}
-		if priority := cmp.Compare(serverPriority[a.node.Host], serverPriority[b.node.Host]); priority != 0 {
-			return priority
-		}
-		return cmp.Compare(a.elapsed, b.elapsed)
-	})
+	if !currentHealthy && failed == nil {
+		failed = active
+	}
+	best := bestProbe(successes, serverPriority, failed)
 
 	var minCount int
 	for k, v := range serverPriority {
@@ -277,8 +273,8 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 			}
 		}
 	}
-	if currentHealthy && !worthSwitching(currentLatency, successes[0].elapsed) {
+	if currentHealthy && !worthSwitching(currentLatency, best.elapsed) {
 		return current, nil
 	}
-	return successes[0].node.String(), nil
+	return best.raw, nil
 }

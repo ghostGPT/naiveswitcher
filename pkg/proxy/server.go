@@ -14,11 +14,16 @@ import (
 	"naiveswitcher/util"
 )
 
-// DataServerDown 定义服务器下线检测的数据模式
+// SOCKS method reply plus a CONNECT success with an unspecified bind
+// address and no payload. Naive may encode either address family.
+var emptyIPv4Reply = [12]byte{5, 0, 5, 0, 0, 1}
+var emptyIPv6Reply = [24]byte{5, 0, 5, 0, 0, 4}
+
+// DataServerDown also retains the historical CONNECT-only buffer pattern
+// used by callers of HandleConnection.
 var DataServerDown = map[[12]byte]struct{}{
-	{
-		5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-	}: {},
+	{5, 0, 0, 1}:   {},
+	emptyIPv4Reply: {},
 }
 
 const forwardBufferSize = 64 * 1024
@@ -30,8 +35,8 @@ func ServeTCP(state *types.GlobalState, l net.Listener, doSwitch chan<- types.Sw
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := serveSOCKS(ctx, l, common.UpstreamListenPort, func(ctx context.Context, conn net.Conn) {
-		handleConnectionContext(ctx, state, conn, bufPool, doSwitch, common.UpstreamListenPort)
+	if err := serveSOCKS(ctx, l, common.UpstreamListenPort(), func(ctx context.Context, conn net.Conn) {
+		handleConnectionContext(ctx, state, conn, bufPool, doSwitch, common.UpstreamListenPort())
 	}, udpFailureObserver(state, doSwitch)); err != nil && ctx.Err() == nil {
 		log.DebugF("SOCKS listener stopped: %v\n", err)
 	}
@@ -39,7 +44,7 @@ func ServeTCP(state *types.GlobalState, l net.Listener, doSwitch chan<- types.Sw
 
 // HandleConnection 处理单个连接
 func HandleConnection(state *types.GlobalState, conn net.Conn, bufPool *sync.Pool, doSwitch chan<- types.SwitchRequest) {
-	handleConnection(state, conn, bufPool, doSwitch, common.UpstreamListenPort)
+	handleConnection(state, conn, bufPool, doSwitch, common.UpstreamListenPort())
 }
 
 func handleConnection(state *types.GlobalState, conn net.Conn, bufPool *sync.Pool, doSwitch chan<- types.SwitchRequest, upstreamAddress string) {
@@ -113,13 +118,18 @@ func closeRead(conn net.Conn) {
 }
 
 func isServerDown(written int, data []byte) bool {
-	if written != 12 {
+	if len(data) < written {
 		return false
 	}
-	var key [12]byte
-	copy(key[:], data[:12])
-	_, isDown := DataServerDown[key]
-	return isDown
+	switch written {
+	case len(emptyIPv4Reply):
+		_, down := DataServerDown[[12]byte(data)]
+		return down
+	case len(emptyIPv6Reply):
+		return [24]byte(data) == emptyIPv6Reply
+	default:
+		return false
+	}
 }
 
 func udpFailureObserver(state *types.GlobalState, doSwitch chan<- types.SwitchRequest) func() func(error) {

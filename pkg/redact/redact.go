@@ -59,8 +59,24 @@ func Server(server string) string {
 		return "***"
 	}
 	name := Host(u.Hostname())
+	addr := net.ParseIP(u.Hostname())
+	peer := u.Query().Get("peer")
+	if addr != nil && peer != "" {
+		name = Host(peer)
+		if parts := strings.Split(peer, "."); len(parts) == 2 {
+			name = maskLabel(parts[0]) + "." + parts[1]
+		}
+	}
 	if port := u.Port(); port != "" && port != "443" {
 		name += ":" + port
+	}
+	if addr != nil && peer != "" {
+		family := "IPv6"
+		if addr.To4() != nil {
+			family = "IPv4"
+		}
+		// Multiple A or AAAA records for the same peer remain distinguishable.
+		name += " · " + family + " #" + ServerID(u.Host)[:6]
 	}
 	return name
 }
@@ -78,10 +94,14 @@ func Register(servers ...string) {
 	pairs := make(map[string]string, len(servers))
 	for _, server := range servers {
 		u, err := url.Parse(server)
-		if err != nil || u.Hostname() == "" || net.ParseIP(u.Hostname()) != nil {
+		if err != nil {
 			continue
 		}
-		pairs[u.Hostname()] = Host(u.Hostname())
+		for _, host := range []string{u.Hostname(), u.Query().Get("peer")} {
+			if host != "" && net.ParseIP(host) == nil {
+				pairs[host] = Host(host)
+			}
+		}
 	}
 	add(pairs)
 }
