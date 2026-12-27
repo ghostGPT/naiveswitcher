@@ -57,6 +57,7 @@ Usage of ./naiveswitcher:
 
 - 当前节点和候选节点都从冷启动开始计时。每轮最多同时运行 3 个测速进程，单个地址限时 5 秒，整轮测速限时 20 秒。订阅请求和节点 DNS 解析分别限时 5 秒和 3 秒。
 - 启动时收集到 3 个可用地址即可提前结束。故障切换优先尝试同节点的另一地址族，定时测速优先测试当前地址，按上面的切换阈值决定是否切换。
+- 普通选优优先选历史避开次数少的可用入口，次数相同再比较耗时。当最低耗时的 IPv4 入口与同节点 IPv6 入口优先级相同，且 IPv6 最多慢 10 毫秒时，优先选择 IPv6。
 - 测速不会重启正在使用的代理。测速进程会在请求结束、取消或超时时回收。大订阅在本轮超时前可能无法遍历完，除优先测试的当前节点外，其他节点每轮随机排序。
 - 订阅请求失败、返回空列表或包含无效节点时会沿用上次的订阅来源重新解析。按完整节点地址去重，同一 IP 的不同端口分别探测。
 
@@ -111,12 +112,12 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
 
 ### Web 界面
 
-#### 主界面
-- <http://localhost:1081/> - 主控制面板，包含服务器状态、日志查看器和控制功能
+- [概览](http://localhost:1081/) 显示当前入口、运行状态、历史避开次数和目标地址族。首页的「避开当前」会增加一次避开记录。要比较节点，可先打开最佳测试。
+- [最佳测试](http://localhost:1081/b) 分别保留本次运行中最近一次实际选优和手动测试。打开页面只读取结果。点击「测试全部节点」使用当前节点池和正常测速逻辑，在 20 秒预算内尽量遍历全部入口，不刷新订阅、不切换、不增加避开次数。实际选优会优先于手动测试。确认切换后才会应用手动选择。
+- [Ping](http://localhost:1081/p) 显示各入口的平均延迟和应答数。ICMP 延迟不参与最佳选优。
+- [节点列表](http://localhost:1081/s) 显示脱敏名称、入口地址族和短编号，支持手动刷新订阅和切换。非浏览器请求及 `?format=text` 保留原有的 `/s` 刷新并导出 IP、`/p` 执行 Ping 的纯文本行为。IP 清单包含完整节点地址，请只在可信网络内使用。
 
-#### 传统接口（保留）
-- <http://localhost:1081/s> - 服务器数量和 IP 列表（规则中的绕过列表）
-- <http://localhost:1081/p> - 服务器 ping 状态
+入口地址族指连接代理节点使用的 IP。目标分类直接读取 SOCKS 请求的地址类型，不增加 DNS 查询，也不记录访问的域名或 IP。TCP 在连接结束时累计，UDP 每个新流累计一次，均随代理进程重启清零。域名请求无法从本地推断出口实际使用的地址族。连接本地代理失败等尚未读到目标的情况归入未识别。确认错误和待确认按各自的 30 秒窗口统计，切换阈值仍按当前入口的总错误数判断。
 
 #### API 接口
 
@@ -138,7 +139,13 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
   "error_count": 0,
   "connection_health": {
     "tcp_dial": 0, "socks": 0, "udp_tunnel": 0,
-    "confirmed_empty": 0, "unconfirmed": 2, "probing": false
+    "confirmed_empty": 0, "unconfirmed": 2, "probing": false,
+    "targets": {
+      "ipv4": {"tcp": 36, "udp": 3, "failures": 0, "unconfirmed": 1},
+      "ipv6": {"tcp": 24, "udp": 5, "failures": 0, "unconfirmed": 1},
+      "domain": {"tcp": 8, "udp": 0, "failures": 0, "unconfirmed": 0},
+      "unknown": {"tcp": 0, "udp": 0, "failures": 0, "unconfirmed": 0}
+    }
   },
   "down_stats": {...},
   "naive_version": "v131.0.6778.86-1",
@@ -149,6 +156,10 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
   "start_time": 1234567890
 }
 ```
+
+**GET** `/api/benchmark` 读取手动测试和实际选优快照。**POST** `/api/benchmark` 进行一次手动测试并返回快照，同时只能运行一轮。结果包括入口、耗时、状态、避开次数、推荐入口及策略实际选取的入口。提前结束和未测试的入口单独标记。
+
+**POST** `/api/ping` 执行入口 Ping。**POST** `/api/subscription` 刷新订阅和节点池。
 
 **POST** `/api/switch` - 切换服务器
 ```json

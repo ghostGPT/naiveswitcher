@@ -285,7 +285,7 @@ func TestStatusSeparatesEmptyResponsesFromFailures(t *testing.T) {
 	now := time.Now()
 	state.RecordFailureReason(0, now, types.FailureTCP)
 	state.RecordFailureReason(0, now, types.FailureUDP)
-	state.RecordEmptyResponse(0, now)
+	state.RecordEmptyResponse(0, now, types.TargetIPv6)
 	w := httptest.NewRecorder()
 	handleStatusAPI(state, &config.Config{}, w, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 	for _, want := range []string{`"error_count":2`, `"tcp_dial":1`, `"udp_tunnel":1`, `"unconfirmed":1`, `"confirmed_empty":0`} {

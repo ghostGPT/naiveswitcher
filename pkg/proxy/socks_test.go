@@ -230,7 +230,7 @@ func TestIPv6EmptyConnectReplyAcrossReads(t *testing.T) {
 }
 
 func TestSOCKSRequestLengthAcrossReads(t *testing.T) {
-	for _, host := range []string{"203.0.113.1", "2001:db8::1", "a.example", "longer.domain.example"} {
+	for host, kind := range map[string]types.TargetKind{"203.0.113.1": types.TargetIPv4, "2001:db8::1": types.TargetIPv6, "a.example": types.TargetDomain, "longer.domain.example": types.TargetDomain} {
 		dest, err := uot.Address(host, 443)
 		if err != nil {
 			t.Fatal(err)
@@ -248,6 +248,9 @@ func TestSOCKSRequestLengthAcrossReads(t *testing.T) {
 			}
 		}
 		c.Close()
+		if c.target != kind {
+			t.Fatalf("got target %v for %s", c.target, host)
+		}
 	}
 }
 
@@ -273,7 +276,7 @@ func TestSOCKSPayloadWithoutResponseIsUnconfirmed(t *testing.T) {
 	}
 	cancel()
 	<-done
-	if got := state.RecentHealth(time.Now()); got.Failures != 0 || got.Unconfirmed != 1 {
+	if got := state.RecentHealth(time.Now()); got.Failures != 0 || got.Unconfirmed != 1 || got.Targets.Domain.Unconfirmed != 1 || got.Targets.Domain.TCP != 1 {
 		t.Fatalf("health = %+v", got)
 	}
 }

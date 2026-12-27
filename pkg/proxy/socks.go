@@ -8,6 +8,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"naiveswitcher/internal/types"
 )
 
 // ServeSOCKS serves TCP CONNECT and UDP ASSOCIATE on one SOCKS5 port through
@@ -35,7 +37,7 @@ func ServeSOCKS(ctx context.Context, listener net.Listener, upstream string) err
 	})
 }
 
-func serveSOCKS(ctx context.Context, listener net.Listener, upstream string, tcp func(context.Context, net.Conn), observers ...func() func(error)) error {
+func serveSOCKS(ctx context.Context, listener net.Listener, upstream string, tcp func(context.Context, net.Conn), observers ...udpObserver) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
@@ -125,9 +127,23 @@ type socksTCPConn struct {
 	net.Conn
 	prefix        []byte
 	requestSize   int64
+	target        types.TargetKind
 	greetingBytes int
 	response      [len(emptyIPv6Reply)]byte
 	responseN     int
+}
+
+func targetKind(atyp byte) types.TargetKind {
+	switch atyp {
+	case 1:
+		return types.TargetIPv4
+	case 4:
+		return types.TargetIPv6
+	case 3:
+		return types.TargetDomain
+	default:
+		return types.TargetUnknown
+	}
 }
 
 func (c *socksTCPConn) Read(p []byte) (int, error) {
@@ -144,6 +160,7 @@ func (c *socksTCPConn) Read(p []byte) (int, error) {
 	}
 	p = p[:n]
 	if c.requestSize == 0 {
+		c.target = targetKind(p[0])
 		switch p[0] {
 		case 1:
 			c.requestSize = 6 + 1 + 4 + 2

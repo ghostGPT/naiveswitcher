@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"slices"
 	"time"
+
+	"naiveswitcher/internal/types"
 )
 
 // A group identifies one subscription endpoint across IP families.
@@ -30,6 +32,7 @@ func PriorityKey(u *url.URL) string {
 }
 
 type candidate struct {
+	row             *types.ProbeRow
 	node            *url.URL
 	raw, group, key string
 	v6              bool

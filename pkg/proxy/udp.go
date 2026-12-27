@@ -15,7 +15,7 @@ import (
 const udpIdleTimeout = 2 * time.Minute
 
 // serveUDPRequest starts after the greeting and command header have been read.
-func serveUDPRequest(parent context.Context, control net.Conn, upstream string, flowSlots chan struct{}, observers ...func() func(error)) {
+func serveUDPRequest(parent context.Context, control net.Conn, upstream string, flowSlots chan struct{}, observers ...udpObserver) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer control.Close()
@@ -95,13 +95,14 @@ func serveUDPRequest(parent context.Context, control net.Conn, upstream string, 
 			queue = make(chan []byte, 8)
 			flows[key] = queue
 			wg.Add(1)
+			kind := targetKind(buf[3])
 			go func(queue chan []byte, target string, targetPort uint16, client *net.UDPAddr) {
 				defer wg.Done()
 				defer func() { <-flowSlots }()
 				defer func() { mu.Lock(); delete(flows, key); mu.Unlock() }()
 				var report func(error)
 				if len(observers) > 0 {
-					report = observers[0]()
+					report = observers[0](kind)
 				}
 				err := relayUDPFlow(ctx, upstream, target, targetPort, queue, udp, client)
 				if report != nil && ctx.Err() == nil {

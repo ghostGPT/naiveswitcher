@@ -1,237 +1,374 @@
-var currentData = {};
-var autoSwitchPaused = false;
-var countdown = 3;
+'use strict';
 
-function toast(msg, type) {
-    var m = {ok:'to',err:'te',info:'ti'};
-    var c = document.getElementById('toast-container');
-    var el = document.createElement('div');
-    el.className = 't ' + (m[type] || 'ti');
-    el.textContent = msg;
-    c.appendChild(el);
-    setTimeout(function() {
-        el.classList.add('out');
-        setTimeout(function() { el.remove(); }, 150);
-    }, 2500);
+const $ = id => document.getElementById(id);
+const pages = {'/': 'home', '/b': 'benchmark', '/s': 'nodes', '/p': 'ping'};
+const page = pages[location.pathname] || 'home';
+let statusData = {}, reports = {}, selectedTab, loading = false, testing = false;
+const statusLabels = {ok:'可用', timeout:'超时', failed:'失败', skipped:'未测试', interrupted:'提前结束', unresolved:'解析失败'};
+const families = {ipv4:'IPv4', ipv6:'IPv6', domain:'域名', unknown:'未识别'};
+
+function el(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
 }
 
-function tick() {
-    var el = document.getElementById('refresh-countdown');
-    if (el) el.textContent = countdown + 's';
-    if (countdown <= 0) { countdown = 3; poll(); }
-    else countdown--;
+function message(id, value) {
+    $(id).textContent = value || '';
+    $(id).hidden = !value;
 }
 
-function poll() {
-    fetch('/api/status').then(function(r) { return r.json(); }).then(function(res) {
-        if (res.success && res.data) { currentData = res.data; render(); }
-    }).catch(function() {});
+function toast(text) {
+    const item = el('div', 'toast', text);
+    $('toast-container').append(item);
+    setTimeout(() => item.remove(), 4000);
 }
 
-function render() {
-    var d = currentData;
-    var err = d.error_count || 0;
+async function api(path, post, body = {}) {
+    const response = await fetch('/api/' + path, post ? {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+    } : {cache:'no-store'});
+    const result = await response.json();
+    if (!result.success) throw new Error(result.error || '请求失败');
+    return result.data;
+}
 
-    setText('current-server', d.current_server || '未知');
-
-    var dot = document.getElementById('server-status-indicator');
-    if (dot) dot.className = 'd' + (err > 5 ? ' de' : err > 0 ? ' dw' : '');
-
-    setText('uptime', d.uptime || '--');
-    setText('goroutine-count', d.goroutine_count || '--');
-    setText('memory-usage', d.memory_usage_mb ? d.memory_usage_mb + ' MB' : '--');
-    setText('last-update', new Date().toLocaleTimeString());
-
-    var ecEl = document.getElementById('error-count');
-    if (ecEl) {
-        ecEl.textContent = err;
-        ecEl.className = err > 5 ? 'et' : err > 0 ? 'wt' : 'ok';
-    }
-
-    var health = d.connection_health || {};
-    var reasons = [];
-    if (health.tcp_dial) reasons.push('TCP 连接 ' + health.tcp_dial);
-    if (health.udp_tunnel) reasons.push('UDP 隧道 ' + health.udp_tunnel);
-    if (health.socks) reasons.push('SOCKS 握手 ' + health.socks);
-    if (health.confirmed_empty) reasons.push('复测失败 ' + health.confirmed_empty);
-    setText('error-reasons', reasons.length ? reasons.join(' · ') + '，共 ' : '');
-    var pending = health.unconfirmed || 0;
-    setText('empty-responses', pending ? pending + ' 次空响应' + (health.probing ? '，复测中' : '，未计入错误') : '0');
-
-    autoSwitchPaused = d.auto_switch_paused || false;
-    var asEl = document.getElementById('auto-switch-status');
-    if (asEl) {
-        asEl.innerHTML = '<span class="d' + (autoSwitchPaused ? ' dw' : '') + '"></span> ' +
-            (autoSwitchPaused ? '已暂停' : '运行中');
-    }
-
-    var asBtn = document.getElementById('auto-switch-btn');
-    if (asBtn) asBtn.textContent = autoSwitchPaused ? '恢复自动' : '暂停自动';
-
-    var nv = d.naive_version || '--';
-    if (nv !== '--') {
-        var m = nv.match(/(v[\d.]+(?:-\d+)?)-/);
-        if (m) nv = m[1];
-    }
-    setText('naive-version', nv);
-
-    var nu = document.getElementById('naive-update');
-    if (nu) {
-        var latest = d.naive_latest_version || '';
-        var updating = !!d.naive_updating;
-        nu.hidden = !latest && !updating;
-        var link = document.getElementById('naive-update-link');
-        link.textContent = latest ? '有新版 ' + latest : '';
-        if (latest && /^https:\/\/github\.com\//.test(d.naive_release_url || '')) link.href = d.naive_release_url;
-        else link.removeAttribute('href');
-        var btn = document.getElementById('naive-update-btn');
-        btn.disabled = updating;
-        btn.textContent = updating ? '更新中…' : '更新';
-        var ue = document.getElementById('naive-update-error');
-        ue.hidden = !d.naive_update_error;
-        ue.textContent = d.naive_update_error ? '更新失败：' + d.naive_update_error : '';
-    }
-
-    var sv = d.switcher_version || '--';
-    if (sv !== '--' && sv.charAt(0) !== 'v') sv = 'v' + sv;
-    setText('switcher-version', sv);
-
-    var ds = d.down_stats || {};
-    var dsEl = document.getElementById('down-stats');
-    if (dsEl) {
-        var keys = Object.keys(ds);
-        if (keys.length === 0) { dsEl.textContent = '暂无记录'; }
-        else {
-            var t = '';
-            keys.forEach(function(k) { t += k + ': ' + ds[k] + '\n'; });
-            dsEl.textContent = t.trim();
+function action(id, pending, handler) {
+    const button = $(id);
+    button.addEventListener('click', async () => {
+        const original = button.textContent;
+        button.disabled = true;
+        button.textContent = pending;
+        button.dataset.busy = '1';
+        try { await handler(); }
+        catch (err) { toast(err.message); }
+        finally {
+            button.disabled = false;
+            if (button.textContent === pending) button.textContent = original;
+            delete button.dataset.busy;
+            if (page === 'home') {
+                renderControls();
+                if (id === 'naive-update-btn' && statusData.naive_updating) button.disabled = true;
+            }
+            if (page === 'benchmark') renderBenchmark();
         }
+    });
+}
+
+function nodeLabel(node, markCurrent = false) {
+    const group = el('span', 'node');
+    const name = node.name || '未连接';
+    const suffix = name.match(/^(.*?) · (IPv[46]) #([a-f0-9]+)$/);
+    const literal = name.match(/^IPv6 #([a-f0-9]+)(:\d+)?$/);
+    const family = node.family || (suffix && suffix[2]) || (literal && 'IPv6');
+    const label = suffix ? suffix[1] : literal ? '固定地址' + (literal[2] || '') : name;
+    group.append(el('span', 'label', label));
+    if (family) group.append(el('span','tag ' + family, family === 'domain' ? '域名' : family));
+    const id = suffix ? suffix[3] : literal ? literal[1] : node.id && node.id.slice(0, 6);
+    if (id) group.append(el('span','id','#' + id));
+    if (markCurrent && node.id && node.id === statusData.current_server_id) group.append(el('span','tag current','当前'));
+    return group;
+}
+
+function serverByID(id) {
+    return (statusData.available_servers || []).find(n => n.id === id);
+}
+
+function renderControls() {
+    const paused = statusData.auto_switch_paused;
+    const auto = $('auto-switch-btn');
+    if (!auto.dataset.busy) {
+        auto.disabled = paused === undefined;
+        auto.textContent = paused ? '恢复自动' : '暂停自动';
     }
+    if (!$('avoid-btn').dataset.busy) $('avoid-btn').disabled = !statusData.current_server_id;
+    const dropdown = $('server-select');
+    if (!$('switch-btn').dataset.busy) $('switch-btn').disabled = !dropdown.value || dropdown.value === statusData.current_server_id;
+}
 
-    var sel = document.getElementById('server-select');
-    if (!sel) return;
-    var cur = d.current_server_id;
-    var svrs = d.available_servers || [];
-    var prev = sel.value;
-    sel.innerHTML = '<option value="">选择服务器…</option>';
-    svrs.forEach(function(s) {
-        var o = document.createElement('option');
-        o.value = s.id;
-        o.textContent = s.name + (s.id === cur ? ' ✓' : '');
-        if (s.id === cur) o.disabled = true;
-        sel.appendChild(o);
+function renderHome() {
+    const d = statusData, h = d.connection_health || {};
+    const current = serverByID(d.current_server_id) || {id:d.current_server_id, name:d.current_server};
+    $('current-server').replaceChildren(nodeLabel(current));
+    $('server-status-indicator').className = !d.current_server_id ? 'off' : d.error_count ? 'warning' : '';
+    $('auto-switch-status').textContent = d.auto_switch_paused ? '已锁定 · 自动切换暂停' : '自动切换已开启';
+    $('last-update').textContent = new Date().toLocaleTimeString('zh-CN',{hour12:false}) + ' 更新';
+    $('error-count').textContent = d.error_count;
+    $('error-count').style.color = d.error_count ? 'var(--bad)' : 'var(--accent)';
+    $('empty-responses').textContent = h.unconfirmed || 0;
+    $('checking').textContent = h.probing ? '正在复测…' : '';
+    const causes = {tcp_dial:'TCP 连接', socks:'SOCKS 握手', udp_tunnel:'UDP 隧道', confirmed_empty:'复测未通过'};
+    message('error-reasons', Object.keys(causes).filter(k => h[k]).map(k => causes[k] + ' ' + h[k]).join(' · '));
+    const rows = [];
+    for (const key of Object.keys(families)) {
+        const stats = h.targets && h.targets[key];
+        if (!stats || (key === 'unknown' && !Object.values(stats).some(Boolean))) continue;
+        const row = el('tr');
+        const label = el('td');
+        label.append(el('span', 'tag ' + families[key], families[key]));
+        row.append(label,el('td','',stats.tcp),el('td','',stats.udp),
+            el('td',stats.failures ? 'bad' : '',stats.failures),el('td',stats.unconfirmed ? 'warn' : '',stats.unconfirmed));
+        rows.push(row);
+    }
+    $('target-body').replaceChildren(...rows);
+    $('uptime').textContent = d.uptime;
+    $('memory-usage').textContent = d.memory_usage_mb + ' MB';
+    $('goroutine-count').textContent = d.goroutine_count;
+    const version = (d.naive_version || '').match(/v[\d.]+-\d+/);
+    $('naive-version').textContent = version ? version[0] : d.naive_version || '未知';
+    $('switcher-version').textContent = d.switcher_version ? 'v' + d.switcher_version.replace(/^v/, '') : '未知';
+    const latest = d.naive_latest_version;
+    $('naive-update').hidden = !latest && !d.naive_updating;
+    const link = $('naive-update-link');
+    link.textContent = latest ? '新版 ' + latest : '';
+    if (/^https:\/\/github\.com\//.test(d.naive_release_url)) link.href = d.naive_release_url;
+    else link.removeAttribute('href');
+    if (!$('naive-update-btn').dataset.busy) {
+        $('naive-update-btn').disabled = !!d.naive_updating;
+        $('naive-update-btn').textContent = d.naive_updating ? '更新中…' : '更新';
+    }
+    message('naive-update-error', d.naive_update_error);
+    const history = Object.entries(d.down_stats || {}).sort((a,b) => b[1]-a[1]).map(([name,n]) => {
+        const line = el('div','row');
+        line.append(nodeLabel({name}),el('strong','',n));
+        return line;
     });
-    if (prev && svrs.some(function(s) { return s.id === prev; })) sel.value = prev;
-    syncBtn();
+    $('down-stats').replaceChildren(...(history.length ? history : [el('p','empty','本次运行尚未避开节点')]));
+    const sel = $('server-select'), servers = d.available_servers || [];
+    const key = d.current_server_id + ':' + servers.map(s => s.id).join(',');
+    if (sel.dataset.key !== key) {
+        const old = sel.value;
+        sel.dataset.key = key;
+        sel.replaceChildren(new Option('选择其他节点', ''));
+        for (const s of servers) if (s.id !== d.current_server_id) sel.add(new Option(s.name,s.id));
+        if (old && serverByID(old) && old !== d.current_server_id) sel.value = old;
+    }
+    renderControls();
 }
 
-function setText(id, v) {
-    var el = document.getElementById(id);
-    if (el) el.textContent = v;
+async function choose(id) {
+    const server = serverByID(id);
+    if (!server || id === statusData.current_server_id || !confirm('切换到 ' + server.name + '？现有连接会短暂中断。')) return;
+    await api('switch',true,{type:'select',target_id:id});
+    toast('已切换到 ' + server.name);
+    await refresh();
 }
 
-function syncBtn() {
-    var sel = document.getElementById('server-select');
-    var btn = document.getElementById('switch-btn');
-    btn.disabled = !sel.value || sel.value === currentData.current_server_id;
+function selectButton(node) {
+    const btn = el('button','','切换');
+    btn.setAttribute('aria-label', '切换到 ' + node.name);
+    btn.disabled = node.id === statusData.current_server_id || !serverByID(node.id) || testing || !!reports.running;
+    if (node.id === statusData.current_server_id) { btn.textContent = '当前'; btn.removeAttribute('aria-label'); }
+    else if (!serverByID(node.id)) btn.textContent = '已移除';
+    btn.onclick = async () => {
+        btn.disabled = true;
+        try { await choose(node.id); } catch(err) { toast(err.message); }
+        finally { btn.disabled = node.id === statusData.current_server_id; }
+    };
+    return btn;
 }
 
-function switchToBestServer() {
-    if (!confirm('切换到最佳服务器？')) return;
-    fetch('/api/switch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'avoid', avoid_id: currentData.current_server_id })
-    }).then(function(r) { return r.json(); }).then(function(res) {
-        if (res.success) { toast('正在切换…', 'ok'); setTimeout(poll, 2000); }
-        else toast(res.error || '失败', 'err');
-    }).catch(function(e) { toast('出错：' + e.message, 'err'); });
+function table(headers, rows) {
+    const t = el('table','results');
+    const tr = t.createTHead().insertRow();
+    for (const label of headers) tr.append(el('th',label === '避开' ? 'col-avoid' : '',label));
+    const body = t.createTBody();
+    for (const cells of rows) {
+        const row = body.insertRow();
+        cells.forEach((value,i) => {
+            const td = row.insertCell();
+            if (headers[i] === '避开') td.className = 'col-avoid';
+            td.append(value);
+        });
+    }
+    return t;
 }
 
-function toggleAutoSwitch() {
-    var action = autoSwitchPaused ? 'resume' : 'pause';
-    fetch('/api/auto-switch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: action })
-    }).then(function(r) { return r.json(); }).then(function(res) {
-        if (res.success) { toast(autoSwitchPaused ? '已恢复' : '已暂停', 'ok'); poll(); }
-        else toast(res.error || '失败', 'err');
-    }).catch(function(e) { toast('出错：' + e.message, 'err'); });
+function renderNodes() {
+    const list = statusData.available_servers || [];
+    const counts = ['IPv4','IPv6','domain'].map(f => [f,list.filter(n => n.family === f).length]);
+    $('node-totals').textContent = [list.length + ' 个候选入口', ...counts.filter(a => a[1]).map(([f,n]) => (f==='domain'?'域名':f) + ' ' + n)].join(' · ');
+    const rows = list.map(n => [nodeLabel(n),selectButton(n)]);
+    $('node-list').replaceChildren(rows.length ? table(['节点入口','操作'],rows) : el('p','empty','暂无节点，请刷新订阅。'));
 }
 
-function checkUpdates() {
-    fetch('/api/update', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-    }).then(function(r) { return r.json(); }).then(function(res) {
-        if (res.success) toast('已开始检查更新', 'info');
-        else toast(res.error || '失败', 'err');
-    }).catch(function(e) { toast('出错：' + e.message, 'err'); });
+function ms(value) { return value < 0.1 ? '< 0.1 ms' : value.toFixed(1) + ' ms'; }
+
+function latency(row, max) {
+    if (row.status !== 'ok') {
+        const label = statusLabels[row.status] || '未知';
+        const result = el('span', ['timeout','failed','unresolved'].includes(row.status) ? 'bad' : 'subtle', label);
+        if (row.elapsed_ms) result.title = '已耗时 ' + ms(row.elapsed_ms);
+        return result;
+    }
+    const value = row.elapsed_ms ?? row.ms;
+    const result = el('span','rtt');
+    const track = el('span','track');
+    const bar = el('span');
+    bar.style.width = Math.max(2,100*value/max) + '%';
+    track.append(bar);
+    result.append(track,ms(value));
+    return result;
 }
 
-function updateNaive() {
-    var v = currentData.naive_latest_version || '最新版';
-    if (!confirm('下载并切换到 naiveproxy ' + v + '？\n会短暂中断现有连接；新版启动失败会自动换回当前版本。')) return;
-    fetch('/api/naive-update', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-    }).then(function(r) { return r.json(); }).then(function(res) {
-        if (res.success) { toast('开始更新 naiveproxy', 'info'); poll(); }
-        else toast(res.error || '失败', 'err');
-    }).catch(function(e) { toast('出错：' + e.message, 'err'); });
+function byLatency(a,b) {
+    return (b.status==='ok') - (a.status==='ok') ||
+        (a.status==='ok' ? (a.elapsed_ms ?? a.ms) - (b.elapsed_ms ?? b.ms) : a.name.localeCompare(b.name));
 }
 
-function viewLogs() {
-    document.getElementById('logs-modal').classList.add('active');
-    var el = document.getElementById('logs-content');
-    el.textContent = '加载中…';
-    fetch('/api/logs').then(function(r) { return r.text(); }).then(function(t) {
-        el.textContent = t.trim() || '暂无日志';
-        el.scrollTop = el.scrollHeight;
-    }).catch(function(e) { el.textContent = '加载失败：' + e.message; });
+function renderPing(rows) {
+    const max = rows.reduce((n,r) => Math.max(n,r.ms),1);
+    const body = rows.sort(byLatency).map(n => [nodeLabel(n,true),latency(n,max),n.sent ? n.received + ' / ' + n.sent : '—']);
+    $('ping-list').replaceChildren(body.length ? table(['节点入口','平均延迟','应答 / 发送'],body) : el('p','empty','没有可测试的节点'));
+    $('run-ping').textContent = '重新 Ping';
 }
 
-function closeLogsModal() {
-    document.getElementById('logs-modal').classList.remove('active');
-}
-
-function switchToSelectedServer() {
-    var sel = document.getElementById('server-select');
-    var s = sel.value;
-    if (!s || !confirm('切换到 ' + sel.options[sel.selectedIndex].textContent + ' ？')) return;
-    fetch('/api/switch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'select', target_id: s })
-    }).then(function(r) { return r.json(); }).then(function(res) {
-        if (res.success) { toast('正在切换…', 'ok'); setTimeout(poll, 2000); }
-        else toast(res.error || '失败', 'err');
-    }).catch(function(e) { toast('出错：' + e.message, 'err'); });
-}
-
-function toggleTheme() {
-    var h = document.documentElement;
-    var cur = localStorage.getItem('theme') || 'auto';
-    var next = cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto';
-    h.classList.remove('dark', 'light');
-    if (next === 'dark') h.classList.add('dark');
-    else if (next === 'light') h.classList.add('light');
-    localStorage.setItem('theme', next);
-    syncThemeBtn(next);
-}
-
-function syncThemeBtn(t) {
-    var labels = {auto:'◐',light:'☀️',dark:'🌙'};
-    document.getElementById('theme-btn').textContent = labels[t] || '◐';
-}
-
-document.addEventListener('DOMContentLoaded', function() {
-    syncThemeBtn(localStorage.getItem('theme') || 'auto');
-    document.getElementById('server-select').addEventListener('change', syncBtn);
-    document.getElementById('logs-modal').addEventListener('click', function(e) {
-        if (e.target === this) closeLogsModal();
+function renderBenchmark() {
+    if (!selectedTab) {
+        const newerSelection = reports.selection && (!reports.preview || Date.parse(reports.selection.at) > Date.parse(reports.preview.at));
+        selectedTab = newerSelection ? 'selection' : 'preview';
+    }
+    const manual = selectedTab === 'preview';
+    for (const key of ['preview','selection']) $(key).setAttribute('aria-pressed',key===selectedTab);
+    const report = reports[selectedTab];
+    const busy = testing || !!reports.running;
+    $('run-benchmark').disabled = busy;
+    message('probe-state', busy ? '正在测试节点，最长约 20 秒。已有结果保留至本轮结束。' : '');
+    const summary = $('result-summary');
+    summary.replaceChildren();
+    $('round-time').textContent = '';
+    if (!report) {
+        $('results').replaceChildren(el('p','empty',manual ? '还没有测试结果。点击「测试全部节点」进行比较，当前连接不会切换。' : '尚无实际选优记录。手动锁定时不会定期选优。'));
+        return;
+    }
+    const rows = [...(report.rows || [])].sort(byLatency);
+    const good = rows.filter(r => r.status === 'ok');
+    const best = rows.find(r => r.id === report.best_id);
+    const pick = rows.find(r => r.id === report.selected_id);
+    const round = {startup:'启动选优',periodic:'定时选优',avoid:'避开当前',preview:'手动测试'};
+    $('round-time').textContent = (round[report.mode] || '选优') + ' · ' + new Date(report.at).toLocaleString('zh-CN',{hour12:false});
+    const top = el('div','row'), left = el('div');
+    left.append(el('p','', (manual ? '推荐入口' : '选优结果') + ' · ' + good.length + ' / ' + rows.length + ' 可用 · 用时 ' + (report.duration_ms / 1000).toFixed(1) + ' 秒'));
+    const title = el('h2');
+    if (pick) title.append(nodeLabel(pick,true));
+    else title.textContent = '本轮没有可用入口';
+    left.append(title);
+    top.append(left);
+    if (pick && pick.id !== statusData.current_server_id && serverByID(pick.id)) {
+        const use = selectButton(pick);
+        use.className = 'primary';
+        use.textContent = '切换至此';
+        top.append(use);
+    }
+    summary.append(top);
+    let reason = '';
+    if (report.reason === 'threshold') reason = '推荐入口的改善未同时达到 20% 和 50 ms，保留原入口。';
+    else if (report.reason === 'alternate') reason = '原入口不可用或已被避开，优先选择了同节点的另一地址族。';
+    else if (best && best.id !== good[0]?.id) reason = '选优会考虑历史避开次数和同节点的 IPv6 优先规则。';
+    if (reason) summary.append(el('p','',reason));
+    const max = good.reduce((n,r) => Math.max(n,r.elapsed_ms),1);
+    const body = rows.map(n => {
+        const name = nodeLabel(n,true);
+        if (n.id === report.best_id) name.append(el('span','tag current','推荐'));
+        const cell = el('div');
+        cell.append(name,el('span','mobile-avoid','避开 ' + n.avoidances + ' 次'));
+        return [cell,latency(n,max),String(n.avoidances),n.status==='ok' && n.id!==statusData.current_server_id ? selectButton(n) : '—'];
     });
-    poll();
-    setInterval(tick, 1000);
+    $('results').replaceChildren(table(['节点入口','耗时 ↑','避开','操作'],body));
+}
+
+async function refresh() {
+    if (loading) return;
+    loading = true;
+    try {
+        statusData = await api('status');
+        if (page === 'home') renderHome();
+        if (page === 'nodes') renderNodes();
+        if (page === 'benchmark' && !testing) {
+            const latest = await api('benchmark');
+            if (!testing) { reports = latest; renderBenchmark(); }
+        }
+        $('connection-error').hidden = true;
+    } catch (_) {
+        $('connection-error').hidden = false;
+    } finally { loading = false; }
+}
+
+function themeButton() {
+    const mode = document.documentElement.className || 'auto';
+    $('theme-btn').textContent = {auto:'◐',dark:'☾',light:'☀'}[mode];
+    $('theme-btn').title = '主题 · ' + {auto:'跟随系统',dark:'深色',light:'浅色'}[mode];
+}
+$('theme-btn').onclick = () => {
+    const root = document.documentElement;
+    root.className = root.className === 'light' ? 'dark' : root.className === 'dark' ? '' : 'light';
+    try { localStorage.setItem('theme',root.className || 'auto'); } catch (_) {}
+    themeButton();
+};
+$('logs-btn').onclick = async () => {
+    const log = $('logs-content');
+    log.textContent = '读取日志中…';
+    $('logs-modal').showModal();
+    try {
+        const response = await fetch('/api/logs',{cache:'no-store'});
+        if (!response.ok) throw new Error();
+        log.textContent = (await response.text()).trim() || '暂无日志';
+        log.scrollTop = log.scrollHeight;
+    } catch (_) { log.textContent = '日志加载失败'; }
+};
+$('close-logs').onclick = () => $('logs-modal').close();
+$('logs-modal').onclick = e => { if (e.target === $('logs-modal')) $('logs-modal').close(); };
+$('server-select').onchange = renderControls;
+action('switch-btn','切换中…',() => choose($('server-select').value));
+action('avoid-btn','切换中…',async () => {
+    if (!confirm('避开当前入口？将增加一次避开记录，并优先尝试同节点的另一地址族。')) return;
+    await api('switch',true,{type:'avoid',avoid_id:statusData.current_server_id});
+    toast('选优完成');
+    await refresh();
 });
+action('auto-switch-btn','设置中…',async () => {
+    await api('auto-switch',true,{action:statusData.auto_switch_paused ? 'resume' : 'pause'});
+    await refresh();
+});
+action('update-btn','检查中…',async () => {
+    await api('update',true);
+    toast('已开始检查更新');
+});
+action('naive-update-btn','更新中…',async () => {
+    if (!confirm('更新 NaiveProxy 会短暂中断现有连接，继续吗？')) return;
+    await api('naive-update',true);
+    toast('开始更新 NaiveProxy');
+    await refresh();
+});
+action('refresh-nodes','刷新中…',async () => {
+    await api('subscription',true);
+    await refresh();
+    toast('订阅已更新');
+});
+action('run-ping','测试中…',async () => {
+    renderPing(await api('ping',true));
+});
+for (const key of ['preview','selection']) $(key).onclick = () => { selectedTab = key; renderBenchmark(); };
+action('run-benchmark','测试中…',async () => {
+    testing = true;
+    selectedTab = 'preview';
+    renderBenchmark();
+    try {
+        reports = await api('benchmark',true);
+    } finally { testing = false; }
+});
+
+themeButton();
+$(page).hidden = false;
+for (const a of document.querySelectorAll('nav a')) {
+    if (pages[a.pathname] === page) {
+        a.setAttribute('aria-current','page');
+        document.title = a.textContent + ' · NaiveSwitcher';
+    }
+}
+refresh();
+setInterval(() => {
+    if (!document.hidden && (page === 'home' || reports.running || $('connection-error').hidden === false)) refresh();
+},3000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });

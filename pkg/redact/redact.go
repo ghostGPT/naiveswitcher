@@ -30,7 +30,7 @@ func Host(host string) string {
 			parts := strings.Split(v4.String(), ".")
 			return parts[0] + "." + parts[1] + ".*.*"
 		}
-		return "ipv6:***"
+		return "IPv6 #" + ServerID(ip.String())[:6]
 	}
 	labels := strings.Split(host, ".")
 	if len(labels) == 1 {
@@ -47,6 +47,20 @@ func maskLabel(label string) string {
 		return label
 	}
 	return label[:1] + "***"
+}
+
+// Family labels the pinned node address, independently of the target.
+func Family(raw string) string {
+	u, err := url.Parse(raw)
+	if err == nil {
+		if ip := net.ParseIP(u.Hostname()); ip != nil {
+			if ip.To4() != nil {
+				return "IPv4"
+			}
+			return "IPv6"
+		}
+	}
+	return "domain"
 }
 
 // Server returns a display name without userinfo or the full hostname.

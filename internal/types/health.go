@@ -24,18 +24,20 @@ const (
 // HealthSnapshot describes the current process only. Unconfirmed responses
 // and probes never contribute to Failures until a check has failed.
 type HealthSnapshot struct {
-	Failures       int  `json:"-"`
-	TCP            int  `json:"tcp_dial"`
-	UDP            int  `json:"udp_tunnel"`
-	SOCKS          int  `json:"socks"`
-	ConfirmedEmpty int  `json:"confirmed_empty"`
-	Unconfirmed    int  `json:"unconfirmed"`
-	Probing        bool `json:"probing"`
+	Targets        TargetStats `json:"targets"`
+	Failures       int         `json:"-"`
+	TCP            int         `json:"tcp_dial"`
+	UDP            int         `json:"udp_tunnel"`
+	SOCKS          int         `json:"socks"`
+	ConfirmedEmpty int         `json:"confirmed_empty"`
+	Unconfirmed    int         `json:"unconfirmed"`
+	Probing        bool        `json:"probing"`
 }
 
 type failure struct {
 	at     time.Time
 	reason FailureReason
+	target TargetKind
 }
 
 type observations struct {
@@ -73,6 +75,7 @@ func (w *observations) prune(now time.Time) {
 }
 
 type healthState struct {
+	targets      TargetStats
 	mu           sync.Mutex
 	generation   uint64
 	failures     observations
@@ -96,6 +99,7 @@ func (s *GlobalState) AdvanceGeneration() {
 	s.health.mu.Lock()
 	defer s.health.mu.Unlock()
 	s.health.generation++
+	s.health.targets = TargetStats{}
 	s.health.probing = false
 	s.health.lastProbe = time.Time{}
 	s.health.lastAttempt = time.Now()
@@ -111,13 +115,17 @@ func (s *GlobalState) RecordFailure(generation uint64, now time.Time) bool {
 }
 
 func (s *GlobalState) RecordFailureReason(generation uint64, now time.Time, reason FailureReason) bool {
+	return s.RecordTargetFailure(generation, now, reason, TargetUnknown)
+}
+
+func (s *GlobalState) RecordTargetFailure(generation uint64, now time.Time, reason FailureReason, target TargetKind) bool {
 	s.health.mu.Lock()
 	defer s.health.mu.Unlock()
 	if generation != s.health.generation || atomic.LoadInt32(&s.Switching) != 0 {
 		return false
 	}
 	s.health.failures.prune(now)
-	s.health.failures.add(failure{now, reason})
+	s.health.failures.add(failure{now, reason, target})
 	atomic.StoreInt32(&s.ErrorCount, int32(s.health.failures.n))
 	return s.health.failures.n >= FailureThreshold
 }
@@ -125,7 +133,7 @@ func (s *GlobalState) RecordFailureReason(generation uint64, now time.Time, reas
 // RecordEmptyResponse reserves at most one check per burst, even if many
 // client connections end concurrently. Successful SOCKS CONNECT alone cannot
 // establish whether the node or just the destination was unavailable.
-func (s *GlobalState) RecordEmptyResponse(generation uint64, now time.Time) bool {
+func (s *GlobalState) RecordEmptyResponse(generation uint64, now time.Time, target TargetKind) bool {
 	h := &s.health
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -133,7 +141,7 @@ func (s *GlobalState) RecordEmptyResponse(generation uint64, now time.Time) bool
 		return false
 	}
 	h.empty.prune(now)
-	h.empty.add(failure{now, failureConfirmedEmpty})
+	h.empty.add(failure{now, failureConfirmedEmpty, target})
 	if h.empty.n < FailureThreshold || h.probing || (!h.lastProbe.IsZero() && now.Sub(h.lastProbe) < 10*time.Second) {
 		return false
 	}
@@ -225,8 +233,12 @@ func (s *GlobalState) RecentHealth(now time.Time) HealthSnapshot {
 	h.failures.prune(now)
 	h.empty.prune(now)
 	atomic.StoreInt32(&s.ErrorCount, int32(h.failures.n))
-	out := HealthSnapshot{Failures: h.failures.n, Unconfirmed: h.empty.n, Probing: h.probing}
+	out := HealthSnapshot{Targets: h.targets, Failures: h.failures.n, Unconfirmed: h.empty.n, Probing: h.probing}
+	for _, sample := range h.empty.items[:h.empty.n] {
+		out.Targets.counts(sample.target).Unconfirmed++
+	}
 	for _, sample := range h.failures.items[:h.failures.n] {
+		out.Targets.counts(sample.target).Failures++
 		switch sample.reason {
 		case FailureTCP:
 			out.TCP++

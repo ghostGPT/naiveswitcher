@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"naiveswitcher/internal/types"
 	"naiveswitcher/pkg/log"
 	"naiveswitcher/pkg/naive"
 	"naiveswitcher/pkg/redact"
@@ -167,6 +168,31 @@ const (
 // FastestContext probes the current node first on periodic checks. Recovery
 // can finish as soon as three healthy candidates have responded.
 func FastestContext(parent context.Context, hostUrls []string, serverPriority map[string]int, deadServer, current string) (string, error) {
+	return runProbes(parent, hostUrls, serverPriority, deadServer, current, nil)
+}
+
+// Measure shares the production probe queue and ranking. Preview mode
+// traverses the whole pool within the round budget and never changes state.
+func Measure(parent context.Context, book *types.ProbeBook, hosts []string, priority map[string]int, dead, current, mode string) (string, error) {
+	ctx, finish := book.Begin(parent, mode)
+	if finish == nil {
+		if parent.Err() != nil {
+			return "", parent.Err()
+		}
+		return "", ErrProbeBusy
+	}
+	report := &types.ProbeReport{Mode: mode, At: time.Now()}
+	defer func() {
+		report.DurationMS = time.Since(report.At).Milliseconds()
+		finish(report)
+	}()
+	return runProbes(ctx, hosts, priority, dead, current, report)
+}
+
+var ErrProbeBusy = errors.New("probe already in progress")
+
+func runProbes(parent context.Context, hostUrls []string, serverPriority map[string]int, deadServer, current string, report *types.ProbeReport) (string, error) {
+	preview := report != nil && report.Mode == "preview"
 	ctx, cancel := context.WithTimeout(parent, roundTimeout)
 	deadline, _ := ctx.Deadline()
 	var wg sync.WaitGroup
@@ -193,6 +219,13 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 	if len(nodes) == 0 {
 		return "", errors.New("no hosts")
 	}
+	if report != nil {
+		report.Rows = make([]types.ProbeRow, len(nodes))
+		for i, c := range nodes {
+			c.row = &report.Rows[i]
+			*c.row = types.ProbeRow{ID: redact.ServerID(c.raw), Name: redact.Server(c.raw), Family: redact.Family(c.raw), Avoidances: serverPriority[c.key], Status: "skipped"}
+		}
+	}
 	active, failed := parseCandidate(current), parseCandidate(deadServer)
 	orderProbes(nodes, active, failed)
 	results := make(chan probeResult, maxConcurrentProbes)
@@ -205,13 +238,16 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 		// A node timer may fire just before the round timer with the same deadline.
 		for running < maxConcurrentProbes && len(nodes) > 0 && ctx.Err() == nil && time.Now().Before(deadline) {
 			u := nodes[0]
-			if current == "" && len(successes) >= 3 && !u.alternate(failed) {
+			if !preview && current == "" && len(successes) >= 3 && !u.alternate(failed) {
 				break
 			}
 			if u.alternate(failed) {
 				pendingAlternates++
 			}
 			nodes = nodes[1:]
+			if u.row != nil {
+				u.row.Status = "interrupted"
+			}
 			running++
 			wg.Go(func() {
 				nodeCtx, stop := context.WithTimeout(ctx, nodeProbeTimeout)
@@ -232,6 +268,19 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 		if res.alternate(failed) {
 			pendingAlternates--
 		}
+		if res.row != nil {
+			res.row.ElapsedMS = float64(res.elapsed.Microseconds()) / 1000
+			switch {
+			case res.err == nil:
+				res.row.Status = "ok"
+			case errors.Is(res.err, context.DeadlineExceeded):
+				res.row.Status = "timeout"
+			case errors.Is(res.err, context.Canceled):
+				res.row.Status = "interrupted"
+			default:
+				res.row.Status = "failed"
+			}
+		}
 		if res.err != nil {
 			log.DebugF("check activity failed, host: %s, error: %v\n", redact.Server(res.raw), res.err)
 			continue
@@ -241,7 +290,7 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 			currentLatency, currentHealthy = res.elapsed, true
 		}
 		// Do not let unrelated fast probes cancel an in-flight alternate.
-		if res.alternate(failed) || current == "" && len(successes) >= 3 && pendingAlternates == 0 {
+		if !preview && (res.alternate(failed) || current == "" && len(successes) >= 3 && pendingAlternates == 0) {
 			break
 		}
 	}
@@ -254,10 +303,21 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 		}
 		return "", errors.New("no valid hosts found")
 	}
-	if !currentHealthy && failed == nil {
+	if !preview && !currentHealthy && failed == nil {
 		failed = active
 	}
 	best := bestProbe(successes, serverPriority, failed)
+	if report != nil {
+		report.BestID = best.row.ID
+		report.SelectedID = best.row.ID
+		report.Reason = "rank"
+		if best.alternate(failed) {
+			report.Reason = "alternate"
+		}
+		if preview {
+			return best.raw, nil
+		}
+	}
 
 	var minCount int
 	for k, v := range serverPriority {
@@ -279,6 +339,10 @@ func FastestContext(parent context.Context, hostUrls []string, serverPriority ma
 		}
 	}
 	if currentHealthy && !worthSwitching(currentLatency, best.elapsed) {
+		if report != nil && best.raw != current {
+			report.SelectedID = redact.ServerID(current)
+			report.Reason = "threshold"
+		}
 		return current, nil
 	}
 	return best.raw, nil

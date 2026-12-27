@@ -195,7 +195,13 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 	if periodic && state.IsNaiveRunning() {
 		current = state.CurrentServer()
 	}
-	newFastestUrl, err := subscription.FastestContext(ctx, hostUrls, priority, deadServer, current)
+	mode := "startup"
+	if periodic {
+		mode = "periodic"
+	} else if deadServer != "" {
+		mode = "avoid"
+	}
+	newFastestUrl, err := subscription.Measure(ctx, &state.Probes, hostUrls, priority, deadServer, current, mode)
 	state.ServerDownPriorityMutex.Lock()
 	state.ServerDownPriority = priority
 	state.ServerDownPriorityMutex.Unlock()

@@ -58,3 +58,10 @@ func TestPinnedCertificateNameIsMasked(t *testing.T) {
 		t.Fatal("pinned hostname was not masked")
 	}
 }
+
+func TestLiteralIPv6LabelIsMaskedAndDistinct(t *testing.T) {
+	a, b := Server("https://[2001:db8::1]"), Server("https://[2001:db8::2]")
+	if a == b || !strings.Contains(a, "IPv6 #") || strings.Contains(a, "db8") || strings.Contains(b, "2001:") {
+		t.Fatalf("bad IPv6 labels: %q, %q", a, b)
+	}
+}

@@ -160,7 +160,7 @@ func TestUDPFailureObserverIgnoresOldFlowsAndNonTunnelErrors(t *testing.T) {
 	state.SetCurrentServer("https://one.example")
 	requests := make(chan types.SwitchRequest, 10)
 	observe := udpFailureObserver(state, requests)
-	oldFlow := observe()
+	oldFlow := observe(types.TargetIPv4)
 	state.AdvanceGeneration()
 	for i := 0; i < types.FailureThreshold; i++ {
 		oldFlow(upstreamConnectError{io.EOF})
@@ -169,16 +169,16 @@ func TestUDPFailureObserverIgnoresOldFlowsAndNonTunnelErrors(t *testing.T) {
 		t.Fatal("old UDP flow counted against replacement")
 	}
 	for i := 0; i < types.FailureThreshold; i++ {
-		observe()(io.EOF)
-		observe()(upstreamConnectError{context.Canceled})
+		observe(types.TargetIPv4)(io.EOF)
+		observe(types.TargetIPv4)(upstreamConnectError{context.Canceled})
 	}
 	if atomic.LoadInt32(&state.ErrorCount) != 0 {
 		t.Fatal("UDP destination/idle error counted as tunnel failure")
 	}
 	for i := 0; i < types.FailureThreshold*2; i++ {
-		observe()(upstreamConnectError{io.EOF})
+		observe(types.TargetIPv4)(upstreamConnectError{io.EOF})
 	}
-	if got := state.RecentHealth(time.Now()); got.UDP != types.FailureThreshold || got.TCP != 0 {
+	if got := state.RecentHealth(time.Now()); got.UDP != types.FailureThreshold || got.TCP != 0 || got.Targets.IPv4.Failures != types.FailureThreshold {
 		t.Fatalf("UDP reasons: %+v", got)
 	}
 	if len(requests) != 1 {

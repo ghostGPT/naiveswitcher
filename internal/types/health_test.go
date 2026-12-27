@@ -137,11 +137,11 @@ func TestEmptyResponseNeedsConfirmation(t *testing.T) {
 	s := &GlobalState{}
 	s.RecordFailureReason(0, now, FailureUDP)
 	for i := 0; i < FailureThreshold; i++ {
-		if probe := s.RecordEmptyResponse(0, now); probe != (i == FailureThreshold-1) {
+		if probe := s.RecordEmptyResponse(0, now, TargetIPv6); probe != (i == FailureThreshold-1) {
 			t.Fatalf("probe after %d empty replies = %v", i+1, probe)
 		}
 	}
-	if s.RecordEmptyResponse(0, now) || s.RecentFailureCount(now) != 1 {
+	if s.RecordEmptyResponse(0, now, TargetIPv6) || s.RecentFailureCount(now) != 1 {
 		t.Fatal("duplicate probe or premature failure")
 	}
 	if s.FinishProbe(0, now, true) {
@@ -151,12 +151,12 @@ func TestEmptyResponseNeedsConfirmation(t *testing.T) {
 		t.Fatalf("healthy probe lost real failures: %+v", got)
 	}
 	for i := 0; i < FailureThreshold; i++ {
-		if s.RecordEmptyResponse(0, now.Add(time.Second)) {
+		if s.RecordEmptyResponse(0, now.Add(time.Second), TargetIPv6) {
 			t.Fatal("rechecked during cooldown")
 		}
 	}
 	later := now.Add(15 * time.Second)
-	if !s.RecordEmptyResponse(0, later) || !s.FinishProbe(0, later, false) {
+	if !s.RecordEmptyResponse(0, later, TargetIPv6) || !s.FinishProbe(0, later, false) {
 		t.Fatal("failed probe should confirm a recent burst")
 	}
 	if got := s.RecentHealth(later); got.Failures != FailureThreshold || got.ConfirmedEmpty != FailureThreshold || got.Probing {
@@ -173,7 +173,7 @@ func TestEmptyResponsesCannotPoisonReplacement(t *testing.T) {
 	burst := func(generation uint64) bool {
 		var probe bool
 		for i := 0; i < FailureThreshold; i++ {
-			probe = s.RecordEmptyResponse(generation, now)
+			probe = s.RecordEmptyResponse(generation, now, TargetIPv6)
 		}
 		return probe
 	}
@@ -192,5 +192,47 @@ func TestEmptyResponsesCannotPoisonReplacement(t *testing.T) {
 	s.AdvanceGeneration()
 	if !burst(2) || s.FinishProbe(2, now.Add(FailureWindow), false) || s.RecentHealth(now.Add(FailureWindow)).Failures != 0 {
 		t.Fatal("expired samples promoted")
+	}
+}
+
+func TestTargetTotalsAndSlidingWindows(t *testing.T) {
+	var s GlobalState
+	now := time.Now()
+	s.RecordFlow(0, TargetIPv4, false)
+	s.RecordFlow(0, TargetIPv6, true)
+	s.RecordFlow(0, TargetDomain, false)
+	s.RecordFailure(0, now)
+	for i := range FailureThreshold {
+		kind := TargetIPv6
+		if i == 0 {
+			kind = TargetDomain
+		}
+		s.RecordEmptyResponse(0, now, kind)
+	}
+	before := s.RecentHealth(now).Targets
+	if before.IPv4.TCP != 1 || before.IPv6.UDP != 1 || before.Domain.TCP != 1 || before.Unknown.Failures != 1 || before.IPv6.Unconfirmed != 10 || before.Domain.Unconfirmed != 1 {
+		t.Fatalf("before probe: %+v", before)
+	}
+	s.FinishProbe(0, now, false)
+	after := s.RecentHealth(now).Targets
+	if after.IPv6.Failures != 10 || after.Domain.Failures != 1 || after.IPv6.Unconfirmed != 0 || after.Unknown.Failures != 0 {
+		t.Fatalf("wrong classification after promotion: %+v", after)
+	}
+	expired := s.RecentHealth(now.Add(FailureWindow)).Targets
+	if expired.Domain.TCP != 1 || expired.IPv6.UDP != 1 || expired.IPv6.Failures != 0 {
+		t.Fatalf("expired: %+v", expired)
+	}
+	s.AdvanceGeneration()
+	s.RecordFlow(0, TargetIPv6, false)
+	if got := s.RecentHealth(now).Targets; got != (TargetStats{}) {
+		t.Fatalf("stale counters: %+v", got)
+	}
+}
+
+func BenchmarkRecordTargetFlow(b *testing.B) {
+	var state GlobalState
+	b.ReportAllocs()
+	for b.Loop() {
+		state.RecordFlow(0, TargetIPv6, false)
 	}
 }

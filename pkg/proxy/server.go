@@ -75,6 +75,7 @@ func handleConnectionContext(ctx context.Context, state *types.GlobalState, conn
 		if ctx.Err() != nil {
 			return
 		}
+		state.RecordFlow(generation, types.TargetUnknown, false)
 		shouldSwitch = state.RecordFailureReason(generation, time.Now(), types.FailureTCP)
 	} else {
 		stop := context.AfterFunc(ctx, func() { naiveConn.Close() })
@@ -101,14 +102,17 @@ func handleConnectionContext(ctx context.Context, state *types.GlobalState, conn
 		if ctx.Err() != nil {
 			return
 		}
+		if shared {
+			state.RecordFlow(generation, socks.target, false)
+		}
 		switch {
 		case shared && socks.responseN >= 2 && socks.response[0] == 5 && socks.response[1] == 255:
-			shouldSwitch = state.RecordFailureReason(generation, time.Now(), types.FailureSOCKS)
+			shouldSwitch = state.RecordTargetFailure(generation, time.Now(), types.FailureSOCKS, socks.target)
 		case !shared && empty:
 			// Retain the legacy HandleConnection failure signature.
 			shouldSwitch = state.RecordFailureReason(generation, time.Now(), types.FailureSOCKS)
 		case shared && empty && copyErr == nil && socks.hasPayload(uploaded):
-			if state.RecordEmptyResponse(generation, time.Now()) {
+			if state.RecordEmptyResponse(generation, time.Now(), socks.target) {
 				// Both directions are closed. Check through the same Naive
 				// process, bypassing the shared SOCKS listener and its counters.
 				conn.Close()
@@ -166,16 +170,19 @@ func isServerDown(written int, data []byte) bool {
 	}
 }
 
-func udpFailureObserver(state *types.GlobalState, doSwitch chan<- types.SwitchRequest) func() func(error) {
-	return func() func(error) {
+type udpObserver func(types.TargetKind) func(error)
+
+func udpFailureObserver(state *types.GlobalState, doSwitch chan<- types.SwitchRequest) udpObserver {
+	return func(target types.TargetKind) func(error) {
 		server, generation, running := state.ProxySnapshot()
 		if !running {
 			state.QueueAutoSwitch(doSwitch, types.SwitchRequest{Type: "recover", Generation: generation})
 			return nil
 		}
+		state.RecordFlow(generation, target, true)
 		return func(err error) {
 			var upstreamErr upstreamConnectError
-			if errors.As(err, &upstreamErr) && !errors.Is(upstreamErr.error, context.Canceled) && state.RecordFailureReason(generation, time.Now(), types.FailureUDP) {
+			if errors.As(err, &upstreamErr) && !errors.Is(upstreamErr.error, context.Canceled) && state.RecordTargetFailure(generation, time.Now(), types.FailureUDP, target) {
 				state.QueueAutoSwitch(doSwitch, types.SwitchRequest{Type: "avoid_auto", AvoidServer: server, Generation: generation})
 			}
 		}

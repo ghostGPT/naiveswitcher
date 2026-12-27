@@ -65,6 +65,7 @@ type SwitchRequest struct {
 // GlobalState 包含全局状态
 // LockedServer: 锁定模式下持久化的节点
 type GlobalState struct {
+	Probes                  ProbeBook
 	ErrorCount              int32 // 使用 int32 以便使用 atomic 操作
 	NaiveCmd                *exec.Cmd
 	NaiveCmdCancel          context.CancelFunc // naive进程的取消函数

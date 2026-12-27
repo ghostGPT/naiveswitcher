@@ -11,10 +11,7 @@ import (
 	"runtime"
 	"runtime/metrics"
 	"strings"
-	"sync"
 	"time"
-
-	proping "github.com/prometheus-community/pro-bing"
 
 	"naiveswitcher/internal/config"
 	"naiveswitcher/internal/types"
@@ -23,7 +20,6 @@ import (
 	"naiveswitcher/pkg/log"
 	"naiveswitcher/pkg/redact"
 	"naiveswitcher/pkg/subscription"
-	"naiveswitcher/util"
 )
 
 //go:embed static/*
@@ -31,104 +27,98 @@ var embeddedFiles embed.FS
 
 // ServeWeb 启动 Web 管理界面
 func ServeWeb(state *types.GlobalState, config *config.Config, doSwitch chan<- types.SwitchRequest, doCheckUpdate chan<- struct{}) {
+	http.ListenAndServe(config.WebPort, webHandler(state, config, doSwitch, doCheckUpdate))
+}
+
+func webHandler(state *types.GlobalState, config *config.Config, doSwitch chan<- types.SwitchRequest, doCheckUpdate chan<- struct{}) http.Handler {
+	mux := http.NewServeMux()
 	// API 端点
-	http.HandleFunc("/api/switch", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/switch", func(w http.ResponseWriter, r *http.Request) {
 		handleSwitchAPI(state, w, r, doSwitch)
 	})
 
-	http.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		handleStatusAPI(state, config, w, r)
 	})
 
-	http.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
 		handleLogsAPI(w, r)
 	})
 
-	http.HandleFunc("/api/auto-switch", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/auto-switch", func(w http.ResponseWriter, r *http.Request) {
 		handleAutoSwitchAPI(state, w, r)
 	})
 
-	http.HandleFunc("/api/update", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/update", func(w http.ResponseWriter, r *http.Request) {
 		handleUpdateAPI(doCheckUpdate, w, r)
 	})
 
-	http.HandleFunc("/api/naive-update", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/naive-update", func(w http.ResponseWriter, r *http.Request) {
 		handleNaiveUpdateAPI(state, w, r, updater.UpgradeNaive)
 	})
 
-	// 保留原有的 /s 和 /p 端点
-	http.HandleFunc("/s", func(w http.ResponseWriter, r *http.Request) {
-		handleSubscription(state, config, w, r)
+	mux.HandleFunc("/api/benchmark", func(w http.ResponseWriter, r *http.Request) {
+		handleBenchmark(state, w, r)
+	})
+	mux.HandleFunc("/api/ping", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if requireJSON(w, r) {
+			writeJSONSuccess(w, pingNodes(r.Context(), state))
+		}
+	})
+	mux.HandleFunc("/api/subscription", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !requireJSON(w, r) {
+			return
+		}
+		if err := subscription.RefreshPool(r.Context(), state, config.SubscribeURL); err != nil {
+			writeJSONError(w, "刷新失败，已保留上次的节点列表", http.StatusBadGateway)
+			return
+		}
+		writeJSONSuccess(w, nil)
 	})
 
-	http.HandleFunc("/p", func(w http.ResponseWriter, r *http.Request) {
-		handlePing(state, w, r)
-	})
-
-	// 静态文件服务 - 提供所有前端文件（HTML, CSS, JS）
-	// 必须放在最后，这样 API 路由才能优先匹配
-	// 创建子文件系统，移除 "static" 前缀
 	webFS, err := fs.Sub(embeddedFiles, "static")
 	if err != nil {
-		panic("Failed to create sub filesystem: " + err.Error())
+		panic(err)
 	}
-	http.Handle("/", http.FileServer(http.FS(webFS)))
-
-	http.ListenAndServe(config.WebPort, nil)
-}
-
-func handleSubscription(state *types.GlobalState, config *config.Config, w http.ResponseWriter, r *http.Request) {
-	if err := subscription.RefreshPool(r.Context(), state, config.SubscribeURL); err != nil {
-		w.WriteHeader(http.StatusBadGateway)
-		w.Write([]byte(redact.Text(err.Error()) + "\n"))
+	static := http.FileServer(http.FS(webFS))
+	page := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		view := r.Clone(r.Context())
+		view.URL.Path = "/"
+		static.ServeHTTP(w, view)
 	}
-	_, servers := state.Servers()
-	w.Write([]byte(fmt.Sprintf("%d servers in pool\n", len(servers))))
-	hostIps := util.BatchLookupURLsIP(r.Context(), servers)
-
-	for host, ips := range hostIps {
-		w.Write([]byte(fmt.Sprintf("%s: %+v\n", redact.Host(host), ips.IPs)))
-	}
-
-	w.Write([]byte("\n\n\n"))
-
-	uniqueIPs := util.UniqueIPs(hostIps)
-	for ip := range uniqueIPs {
-		w.Write([]byte(fmt.Sprintf("%s\n", ip)))
-	}
-}
-
-func handlePing(state *types.GlobalState, w http.ResponseWriter, r *http.Request) {
-	_, servers := state.Servers()
-	hostIps := util.BatchLookupURLsIP(r.Context(), servers)
-	uniqueIps := util.UniqueIPs(hostIps)
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	var sb strings.Builder
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, 16)
-ping:
-	for ip, hosts := range uniqueIps {
-		select {
-		case <-ctx.Done():
-			break ping
-		case slots <- struct{}{}:
-		}
-		wg.Go(func() {
-			defer func() { <-slots }()
-			p := proping.New(ip)
-			p.Count = 3
-			p.Timeout = 3 * time.Second
-			pingErr := p.RunWithContext(ctx)
-			avg := p.Statistics().AvgRtt
-			mu.Lock()
-			fmt.Fprintf(&sb, "%s, avg: %v, err: %v\n", redact.Host(hosts[0]), avg, pingErr)
-			mu.Unlock()
+	// HTML navigation is read-only. Keep the original plain-text endpoints
+	// for scripts and explicit exports, without any automatic ping or refresh.
+	for _, path := range []string{"/s", "/p", "/b"} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Vary", "Accept")
+			w.Header().Set("Cache-Control", "no-store")
+			if path == "/b" || (strings.Contains(r.Header.Get("Accept"), "text/html") && r.URL.Query().Get("format") != "text") {
+				page(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if path == "/s" {
+				handleSubscription(state, config, w, r)
+			} else {
+				handlePing(state, w, r)
+			}
 		})
 	}
-	wg.Wait()
-	w.Write([]byte(sb.String()))
+	mux.Handle("/", static)
+	return mux
 }
 
 // API 处理函数
@@ -383,12 +373,13 @@ func handleNaiveUpdateAPI(state *types.GlobalState, w http.ResponseWriter, r *ht
 // serverView is all the console needs: node URLs carry account credentials
 // and the console is reachable from the LAN without authentication.
 type serverView struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Family string `json:"family"`
 }
 
 func newServerView(server string) serverView {
-	return serverView{ID: redact.ServerID(server), Name: redact.Server(server)}
+	return serverView{ID: redact.ServerID(server), Name: redact.Server(server), Family: redact.Family(server)}
 }
 
 func findServer(state *types.GlobalState, id string) string {
