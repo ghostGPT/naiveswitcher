@@ -13,6 +13,7 @@ import (
 
 	"naiveswitcher/internal/types"
 	"naiveswitcher/internal/uot"
+	"naiveswitcher/pkg/subscription"
 )
 
 func mixedListener(t testing.TB, upstream string, useSwitcher bool) (string, *types.GlobalState, context.CancelFunc, <-chan error) {
@@ -88,7 +89,7 @@ func TestSharedSOCKSTCPAndUDP(t *testing.T) {
 	}
 }
 
-func TestSharedSOCKSFailureAccounting(t *testing.T) {
+func TestSOCKSPreconnectIsNotFailure(t *testing.T) {
 	upstream, _ := fakeNaive(t)
 	address, state, cancel, done := mixedListener(t, upstream, true)
 	c, err := net.Dial("tcp", address)
@@ -105,8 +106,8 @@ func TestSharedSOCKSFailureAccounting(t *testing.T) {
 	}
 	cancel()
 	<-done
-	if atomic.LoadInt32(&state.ErrorCount) != 1 {
-		t.Fatal("Naive failure no longer counted")
+	if atomic.LoadInt32(&state.ErrorCount) != 0 || state.RecentHealth(time.Now()).Unconfirmed != 0 {
+		t.Fatal("CONNECT without client payload counted as a failure")
 	}
 }
 
@@ -225,5 +226,105 @@ func TestIPv6EmptyConnectReplyAcrossReads(t *testing.T) {
 	c.response[21] = 1
 	if isServerDown(24, c.response[:]) {
 		t.Fatal("a real IPv6 bind address is not an empty response")
+	}
+}
+
+func TestSOCKSRequestLengthAcrossReads(t *testing.T) {
+	for _, host := range []string{"203.0.113.1", "2001:db8::1", "a.example", "longer.domain.example"} {
+		dest, err := uot.Address(host, 443)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, w := net.Pipe()
+		c := &socksTCPConn{Conn: r, prefix: []byte{5, 1, 0, 5, 1, 0}}
+		go func() { defer w.Close(); w.Write(append(dest, 42)) }()
+		var b [1]byte
+		for i := 0; i < len(dest)+7; i++ {
+			if _, err := io.ReadFull(c, b[:]); err != nil {
+				t.Fatal(err)
+			}
+			if c.hasPayload(int64(i+1)) != (i == len(dest)+6) {
+				t.Fatalf("%s: wrong payload classification at byte %d", host, i+1)
+			}
+		}
+		c.Close()
+	}
+}
+
+func TestSOCKSPayloadWithoutResponseIsUnconfirmed(t *testing.T) {
+	upstream, _ := fakeNaive(t)
+	address, state, cancel, done := mixedListener(t, upstream, true)
+	c, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	dest, _ := uot.Address("empty.test", 443)
+	req := append([]byte{5, 1, 0, 5, 1, 0}, dest...)
+	c.Write(append(req, 42))
+	c.(*net.TCPConn).CloseWrite()
+	if response, err := io.ReadAll(c); err != nil || len(response) != 12 {
+		t.Fatalf("response %x: %v", response, err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for state.RecentHealth(time.Now()).Unconfirmed == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	if got := state.RecentHealth(time.Now()); got.Failures != 0 || got.Unconfirmed != 1 {
+		t.Fatalf("health = %+v", got)
+	}
+}
+
+func TestEmptyResponseBurstUsesCurrentSOCKS(t *testing.T) {
+	for _, tc := range []struct {
+		target           string
+		probes, failures int
+	}{
+		{"healthy.test", 1, 0}, {"unhealthy.test", 2, types.FailureThreshold},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			old := subscription.ProbeTarget
+			subscription.ProbeTarget = "http://" + tc.target + "/generate_204"
+			t.Cleanup(func() { subscription.ProbeTarget = old })
+			upstream, targets := fakeNaive(t)
+			address, state, cancel, done := mixedListener(t, upstream, true)
+			defer func() { cancel(); <-done }()
+			dest, _ := uot.Address("empty.test", 443)
+			req := append(append([]byte{5, 1, 0, 5, 1, 0}, dest...), 42)
+			for i := 0; i < types.FailureThreshold; i++ {
+				c, err := net.Dial("tcp", address)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.SetDeadline(time.Now().Add(3 * time.Second))
+				c.Write(req)
+				c.(*net.TCPConn).CloseWrite()
+				response, err := io.ReadAll(c)
+				c.Close()
+				if err != nil || len(response) != 12 {
+					t.Fatalf("response %x: %v", response, err)
+				}
+			}
+			for i := 0; i < tc.probes; i++ {
+				select {
+				case host := <-targets:
+					if host != tc.target {
+						t.Fatalf("probe host %q", host)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("health request did not use the current SOCKS process")
+				}
+			}
+			deadline := time.Now().Add(time.Second)
+			for state.RecentHealth(time.Now()).Probing && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if got := state.RecentHealth(time.Now()); got.Probing || got.Failures != tc.failures || got.ConfirmedEmpty != tc.failures || got.Unconfirmed != 0 || len(targets) != 0 {
+				t.Fatalf("unexpected health after %d probes: %+v", tc.probes, got)
+			}
+		})
 	}
 }

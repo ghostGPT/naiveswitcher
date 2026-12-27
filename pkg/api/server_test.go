@@ -279,3 +279,18 @@ func TestStatusAndManualSelectionDistinguishAddresses(t *testing.T) {
 		names[view.Name] = true
 	}
 }
+
+func TestStatusSeparatesEmptyResponsesFromFailures(t *testing.T) {
+	state := &types.GlobalState{}
+	now := time.Now()
+	state.RecordFailureReason(0, now, types.FailureTCP)
+	state.RecordFailureReason(0, now, types.FailureUDP)
+	state.RecordEmptyResponse(0, now)
+	w := httptest.NewRecorder()
+	handleStatusAPI(state, &config.Config{}, w, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	for _, want := range []string{`"error_count":2`, `"tcp_dial":1`, `"udp_tunnel":1`, `"unconfirmed":1`, `"confirmed_empty":0`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("missing %s in %s", want, w.Body.String())
+		}
+	}
+}

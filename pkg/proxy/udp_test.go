@@ -1,10 +1,12 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -45,6 +47,24 @@ func fakeNaive(t testing.TB) (string, <-chan string) {
 					return
 				}
 				c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+				if host == "healthy.test" || host == "unhealthy.test" {
+					req, err := http.ReadRequest(bufio.NewReader(c))
+					if err != nil || req.URL.Path != "/generate_204" {
+						return
+					}
+					req.Body.Close()
+					targets <- host
+					if host == "healthy.test" {
+						io.WriteString(c, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+					} else {
+						io.WriteString(c, "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					}
+					return
+				}
+				if host == "empty.test" {
+					io.Copy(io.Discard, c)
+					return
+				}
 				if host == "failure.test" {
 					return
 				}

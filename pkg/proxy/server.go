@@ -11,6 +11,7 @@ import (
 	"naiveswitcher/internal/types"
 	"naiveswitcher/pkg/common"
 	"naiveswitcher/pkg/log"
+	"naiveswitcher/pkg/subscription"
 	"naiveswitcher/util"
 )
 
@@ -68,37 +69,70 @@ func handleConnectionContext(ctx context.Context, state *types.GlobalState, conn
 		return
 	}
 
-	var serverDown bool = true
-
+	shouldSwitch := false
 	naiveConn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", upstreamAddress)
-	if err != nil && ctx.Err() != nil {
-		return
-	}
-	if err == nil {
-		defer naiveConn.Close()
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		shouldSwitch = state.RecordFailureReason(generation, time.Now(), types.FailureTCP)
+	} else {
 		stop := context.AfterFunc(ctx, func() { naiveConn.Close() })
-		defer stop()
-		uploadDone := make(chan struct{}, 1)
+		uploadDone := make(chan int64, 1)
 		go func() {
-			io.Copy(naiveConn, conn)
+			n, _ := io.Copy(naiveConn, conn)
 			closeWrite(naiveConn)
-			uploadDone <- struct{}{}
+			uploadDone <- n
 		}()
 		buf := bufPool.Get()
-		written, _ := io.CopyBuffer(util.NewDowngradeReaderWriter(conn), util.NewDowngradeReaderWriter(naiveConn), buf.([]byte))
+		written, copyErr := io.CopyBuffer(util.NewDowngradeReaderWriter(conn), util.NewDowngradeReaderWriter(naiveConn), buf.([]byte))
 		closeWrite(conn)
 		closeRead(conn)
-		<-uploadDone
-		serverDown = isServerDown(int(written), buf.([]byte))
-		if socks, ok := conn.(*socksTCPConn); ok {
-			serverDown = isServerDown(int(written), socks.response[:])
+		uploaded := <-uploadDone
+		stop()
+		naiveConn.Close()
+		socks, shared := conn.(*socksTCPConn)
+		reply := buf.([]byte)
+		if shared {
+			reply = socks.response[:]
 		}
+		empty := isServerDown(int(written), reply)
 		bufPool.Put(buf)
+		if ctx.Err() != nil {
+			return
+		}
+		switch {
+		case shared && socks.responseN >= 2 && socks.response[0] == 5 && socks.response[1] == 255:
+			shouldSwitch = state.RecordFailureReason(generation, time.Now(), types.FailureSOCKS)
+		case !shared && empty:
+			// Retain the legacy HandleConnection failure signature.
+			shouldSwitch = state.RecordFailureReason(generation, time.Now(), types.FailureSOCKS)
+		case shared && empty && copyErr == nil && socks.hasPayload(uploaded):
+			if state.RecordEmptyResponse(generation, time.Now()) {
+				// Both directions are closed. Check through the same Naive
+				// process, bypassing the shared SOCKS listener and its counters.
+				conn.Close()
+				healthy := checkUpstream(ctx, upstreamAddress, subscription.ProbeSOCKS)
+				shouldSwitch = state.FinishProbe(generation, time.Now(), healthy || ctx.Err() != nil)
+			}
+		}
 	}
 
-	if serverDown && state.RecordFailure(generation, time.Now()) {
+	if shouldSwitch && ctx.Err() == nil {
 		state.QueueAutoSwitch(doSwitch, types.SwitchRequest{Type: "avoid_auto", AvoidServer: server, Generation: generation})
 	}
+}
+
+func checkUpstream(ctx context.Context, address string, probe func(context.Context, string) error) bool {
+	for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
+		check, cancel := context.WithTimeout(ctx, 4*time.Second)
+		err := probe(check, address)
+		cancel()
+		if err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func closeWrite(conn net.Conn) {
@@ -141,7 +175,7 @@ func udpFailureObserver(state *types.GlobalState, doSwitch chan<- types.SwitchRe
 		}
 		return func(err error) {
 			var upstreamErr upstreamConnectError
-			if errors.As(err, &upstreamErr) && state.RecordFailure(generation, time.Now()) {
+			if errors.As(err, &upstreamErr) && !errors.Is(upstreamErr.error, context.Canceled) && state.RecordFailureReason(generation, time.Now(), types.FailureUDP) {
 				state.QueueAutoSwitch(doSwitch, types.SwitchRequest{Type: "avoid_auto", AvoidServer: server, Generation: generation})
 			}
 		}

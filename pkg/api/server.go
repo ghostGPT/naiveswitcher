@@ -239,6 +239,7 @@ func handleStatusAPI(state *types.GlobalState, config *config.Config, w http.Res
 	}
 	naiveLatest, naiveReleaseURL := state.NaiveUpdate()
 	naiveUpdating, naiveUpdateErr := state.NaiveUpgradeStatus()
+	health := state.RecentHealth(time.Now())
 	data := map[string]interface{}{
 		"naive_latest_version": naiveLatest,
 		"naive_release_url":    naiveReleaseURL,
@@ -246,7 +247,8 @@ func handleStatusAPI(state *types.GlobalState, config *config.Config, w http.Res
 		"naive_update_error":   redact.Text(naiveUpdateErr),
 		"current_server":       redact.Server(current),
 		"current_server_id":    currentID,
-		"error_count":          state.RecentFailureCount(time.Now()),
+		"error_count":          health.Failures,
+		"connection_health":    health,
 		"down_stats":           downStatsCopy,
 		"naive_version":        common.GetNaive(),
 		"switcher_version":     config.Version,

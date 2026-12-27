@@ -48,6 +48,16 @@ function render() {
         ecEl.className = err > 5 ? 'et' : err > 0 ? 'wt' : 'ok';
     }
 
+    var health = d.connection_health || {};
+    var reasons = [];
+    if (health.tcp_dial) reasons.push('TCP 连接 ' + health.tcp_dial);
+    if (health.udp_tunnel) reasons.push('UDP 隧道 ' + health.udp_tunnel);
+    if (health.socks) reasons.push('SOCKS 握手 ' + health.socks);
+    if (health.confirmed_empty) reasons.push('复测失败 ' + health.confirmed_empty);
+    setText('error-reasons', reasons.length ? reasons.join(' · ') + '，共 ' : '');
+    var pending = health.unconfirmed || 0;
+    setText('empty-responses', pending ? pending + ' 次空响应' + (health.probing ? '，复测中' : '，未计入错误') : '0');
+
     autoSwitchPaused = d.auto_switch_paused || false;
     var asEl = document.getElementById('auto-switch-status');
     if (asEl) {

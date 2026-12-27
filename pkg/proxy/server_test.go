@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"net"
 	"os/exec"
@@ -169,6 +170,7 @@ func TestUDPFailureObserverIgnoresOldFlowsAndNonTunnelErrors(t *testing.T) {
 	}
 	for i := 0; i < types.FailureThreshold; i++ {
 		observe()(io.EOF)
+		observe()(upstreamConnectError{context.Canceled})
 	}
 	if atomic.LoadInt32(&state.ErrorCount) != 0 {
 		t.Fatal("UDP destination/idle error counted as tunnel failure")
@@ -176,11 +178,47 @@ func TestUDPFailureObserverIgnoresOldFlowsAndNonTunnelErrors(t *testing.T) {
 	for i := 0; i < types.FailureThreshold*2; i++ {
 		observe()(upstreamConnectError{io.EOF})
 	}
+	if got := state.RecentHealth(time.Now()); got.UDP != types.FailureThreshold || got.TCP != 0 {
+		t.Fatalf("UDP reasons: %+v", got)
+	}
 	if len(requests) != 1 {
 		t.Fatalf("expected one coalesced switch, got %d", len(requests))
 	}
 	req := <-requests
 	if req.AvoidServer != "https://one.example" || req.Generation != state.Generation() {
 		t.Fatalf("incorrect failure owner: %+v", req)
+	}
+}
+
+func TestHealthCheckRetriesOnceAndHonorsCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancel       bool
+		wantAttempts int
+	}{
+		{"recovers", false, 2},
+		{"canceled", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			attempts := 0
+			ok := checkUpstream(ctx, "[::1]:10790", func(probe context.Context, address string) error {
+				attempts++
+				if d, ok := probe.Deadline(); !ok || time.Until(d) > 4*time.Second || address != "[::1]:10790" {
+					t.Fatal("missing timeout or incorrect loopback")
+				}
+				if attempts == 1 {
+					if tc.cancel {
+						cancel()
+					}
+					return io.EOF
+				}
+				return nil
+			})
+			if ok == tc.cancel || attempts != tc.wantAttempts {
+				t.Fatalf("healthy=%v attempts=%d", ok, attempts)
+			}
+		})
 	}
 }

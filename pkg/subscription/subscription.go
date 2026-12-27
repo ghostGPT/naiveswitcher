@@ -115,6 +115,11 @@ var ProbeNode = func(ctx context.Context, node *url.URL) error {
 	return naive.WithProbe(ctx, node.String(), requestProbe)
 }
 
+// ProbeSOCKS checks an existing Naive process without starting a new client.
+func ProbeSOCKS(ctx context.Context, address string) error {
+	return requestProbe(ctx, &url.URL{Scheme: "socks5", Host: address})
+}
+
 func requestProbe(ctx context.Context, socks *url.URL) error {
 	transport := probeTransport()
 	transport.Proxy = http.ProxyURL(socks)

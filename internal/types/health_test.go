@@ -131,3 +131,66 @@ func TestFailureWindowRetainsNewestSamplesAtCapacity(t *testing.T) {
 		t.Fatalf("steady-state failures allocate: %f", allocs)
 	}
 }
+
+func TestEmptyResponseNeedsConfirmation(t *testing.T) {
+	now := time.Now()
+	s := &GlobalState{}
+	s.RecordFailureReason(0, now, FailureUDP)
+	for i := 0; i < FailureThreshold; i++ {
+		if probe := s.RecordEmptyResponse(0, now); probe != (i == FailureThreshold-1) {
+			t.Fatalf("probe after %d empty replies = %v", i+1, probe)
+		}
+	}
+	if s.RecordEmptyResponse(0, now) || s.RecentFailureCount(now) != 1 {
+		t.Fatal("duplicate probe or premature failure")
+	}
+	if s.FinishProbe(0, now, true) {
+		t.Fatal("healthy node triggered switch")
+	}
+	if got := s.RecentHealth(now); got.Failures != 1 || got.UDP != 1 || got.Unconfirmed != 0 || got.Probing {
+		t.Fatalf("healthy probe lost real failures: %+v", got)
+	}
+	for i := 0; i < FailureThreshold; i++ {
+		if s.RecordEmptyResponse(0, now.Add(time.Second)) {
+			t.Fatal("rechecked during cooldown")
+		}
+	}
+	later := now.Add(15 * time.Second)
+	if !s.RecordEmptyResponse(0, later) || !s.FinishProbe(0, later, false) {
+		t.Fatal("failed probe should confirm a recent burst")
+	}
+	if got := s.RecentHealth(later); got.Failures != FailureThreshold || got.ConfirmedEmpty != FailureThreshold || got.Probing {
+		t.Fatalf("failed probe: %+v", got)
+	}
+	if got := s.RecentHealth(now.Add(FailureWindow + time.Second)); got.Failures != 1 || got.ConfirmedEmpty != 1 {
+		t.Fatalf("probe changed sample timestamps: %+v", got)
+	}
+}
+
+func TestEmptyResponsesCannotPoisonReplacement(t *testing.T) {
+	now := time.Now()
+	s := &GlobalState{}
+	burst := func(generation uint64) bool {
+		var probe bool
+		for i := 0; i < FailureThreshold; i++ {
+			probe = s.RecordEmptyResponse(generation, now)
+		}
+		return probe
+	}
+	if !burst(0) {
+		t.Fatal("no probe")
+	}
+	s.AdvanceGeneration()
+	if burst(0) || !burst(1) || s.FinishProbe(0, now, false) || !s.RecentHealth(now).Probing {
+		t.Fatal("stale generation affected new probe")
+	}
+	atomic.StoreInt32(&s.Switching, 1)
+	if s.FinishProbe(1, now, false) || burst(1) || s.RecentHealth(now).Failures != 0 {
+		t.Fatal("planned restart counted")
+	}
+	atomic.StoreInt32(&s.Switching, 0)
+	s.AdvanceGeneration()
+	if !burst(2) || s.FinishProbe(2, now.Add(FailureWindow), false) || s.RecentHealth(now.Add(FailureWindow)).Failures != 0 {
+		t.Fatal("expired samples promoted")
+	}
+}

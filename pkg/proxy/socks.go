@@ -124,6 +124,7 @@ func readSOCKSCommand(conn net.Conn) (byte, error) {
 type socksTCPConn struct {
 	net.Conn
 	prefix        []byte
+	requestSize   int64
 	greetingBytes int
 	response      [len(emptyIPv6Reply)]byte
 	responseN     int
@@ -135,7 +136,34 @@ func (c *socksTCPConn) Read(p []byte) (int, error) {
 		c.prefix = c.prefix[n:]
 		return n, nil
 	}
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	// The replayed greeting and command occupy six bytes. Track only the
+	// request length, never the destination or the client's payload.
+	if n == 0 || c.requestSize > 0 || c.requestSize == -2 {
+		return n, err
+	}
+	p = p[:n]
+	if c.requestSize == 0 {
+		switch p[0] {
+		case 1:
+			c.requestSize = 6 + 1 + 4 + 2
+		case 4:
+			c.requestSize = 6 + 1 + 16 + 2
+		case 3:
+			c.requestSize = -1 // Domain length may arrive in the next read.
+			p = p[1:]
+		default:
+			c.requestSize = -2
+		}
+	}
+	if c.requestSize == -1 && len(p) > 0 {
+		c.requestSize = 6 + 1 + 1 + int64(p[0]) + 2
+	}
+	return n, err
+}
+
+func (c *socksTCPConn) hasPayload(uploaded int64) bool {
+	return c.requestSize > 0 && uploaded > c.requestSize
 }
 
 func (c *socksTCPConn) Write(p []byte) (int, error) {

@@ -28,7 +28,8 @@
     <table>
         <tr><td>运行</td><td id="uptime">--</td></tr>
         <tr><td>自动切换</td><td id="auto-switch-status">--</td></tr>
-        <tr><td>错误</td><td id="error-count">0</td></tr>
+        <tr><td>错误 (30s)</td><td><span id="error-reasons"></span><span id="error-count">0</span></td></tr>
+        <tr><td>待确认</td><td id="empty-responses" title="有请求但没有收到业务响应，不计入错误">0</td></tr>
         <tr><td>更新于</td><td id="last-update">--</td></tr>
     </table>
     <h2>运行时</h2>
@@ -38,7 +39,7 @@
         <tr><td>Naive</td><td><span class="tg" id="naive-version">--</span> <span id="naive-update" hidden><a class="wt" id="naive-update-link" target="_blank" rel="noopener noreferrer"></a> <button class="b" id="naive-update-btn" onclick="updateNaive()">更新</button></span><div class="et" id="naive-update-error" hidden></div></td></tr>
         <tr><td>Switcher</td><td><span class="tg" id="switcher-version">--</span></td></tr>
     </table>
-    <h2>故障</h2>
+    <h2>历史避开次数（含手动）</h2>
     <pre class="st" id="down-stats">加载中…</pre>
     <div class="acts">
         <button class="b p" onclick="switchToBestServer()">切换最佳</button>
@@ -59,6 +60,6 @@
     </div>
 </div>
 <div class="tw" id="toast-container"></div>
-<script src="/app.js?v=3.2.0"></script>
+<script src="/app.js?v=3.3.0"></script>
 </body>
 </html>
