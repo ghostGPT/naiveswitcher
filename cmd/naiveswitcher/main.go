@@ -75,6 +75,7 @@ func main() {
 		state.AutoSwitchMutex.Lock()
 		state.AutoSwitchPaused = ps.AutoSwitchPaused
 		state.LockedServer = ps.LockedServer
+		state.NodePolicy = ps.NodePolicy
 		state.AutoSwitchMutex.Unlock()
 		redact.Register(ps.LockedServer)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"mime"
@@ -48,6 +49,9 @@ func webHandler(state *types.GlobalState, config *config.Config, doSwitch chan<-
 	mux.HandleFunc("/api/auto-switch", func(w http.ResponseWriter, r *http.Request) {
 		handleAutoSwitchAPI(state, w, r)
 	})
+	mux.HandleFunc("/api/auto-switch/nodes", func(w http.ResponseWriter, r *http.Request) {
+		handleNodePolicy(state, w, r)
+	})
 
 	mux.HandleFunc("/api/update", func(w http.ResponseWriter, r *http.Request) {
 		handleUpdateAPI(doCheckUpdate, w, r)
@@ -60,14 +64,9 @@ func webHandler(state *types.GlobalState, config *config.Config, doSwitch chan<-
 	mux.HandleFunc("/api/benchmark", func(w http.ResponseWriter, r *http.Request) {
 		handleBenchmark(state, w, r)
 	})
+	var pings pingHistory
 	mux.HandleFunc("/api/ping", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if requireJSON(w, r) {
-			writeJSONSuccess(w, pingNodes(r.Context(), state))
-		}
+		pings.serveAPI(state, w, r)
 	})
 	mux.HandleFunc("/api/subscription", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -113,7 +112,7 @@ func webHandler(state *types.GlobalState, config *config.Config, doSwitch chan<-
 			if path == "/s" {
 				handleSubscription(state, config, w, r)
 			} else {
-				handlePing(state, w, r)
+				pings.serveText(state, w, r)
 			}
 		})
 	}
@@ -195,9 +194,7 @@ func handleStatusAPI(state *types.GlobalState, config *config.Config, w http.Res
 		return
 	}
 
-	state.AutoSwitchMutex.RLock()
-	paused := state.AutoSwitchPaused
-	state.AutoSwitchMutex.RUnlock()
+	settings := state.Settings()
 
 	uptime := formatUptime(time.Since(time.Unix(state.StartTime, 0)))
 
@@ -219,9 +216,14 @@ func handleStatusAPI(state *types.GlobalState, config *config.Config, w http.Res
 	memoryAlloc := memorySamples[1].Value.Uint64()
 
 	current, servers := state.Servers()
-	available := make([]serverView, 0, len(servers))
+	type availableServer struct {
+		serverView
+		AutoSwitch bool `json:"auto_switch"`
+	}
+	available := make([]availableServer, 0, len(servers))
 	for _, server := range servers {
-		available = append(available, newServerView(server))
+		view := newServerView(server)
+		available = append(available, availableServer{view, settings.NodePolicy.Enabled(view.ID)})
 	}
 	currentID := ""
 	if current != "" {
@@ -242,7 +244,8 @@ func handleStatusAPI(state *types.GlobalState, config *config.Config, w http.Res
 		"down_stats":           downStatsCopy,
 		"naive_version":        common.GetNaive(),
 		"switcher_version":     config.Version,
-		"auto_switch_paused":   paused,
+		"auto_switch_paused":   settings.AutoSwitchPaused,
+		"auto_switch_default":  !settings.NodePolicy.ManualByDefault,
 		"available_servers":    available,
 		"uptime":               uptime,
 		"start_time":           state.StartTime,
@@ -284,36 +287,94 @@ func handleAutoSwitchAPI(state *types.GlobalState, w http.ResponseWriter, r *htt
 		return
 	}
 
-	state.AutoSwitchMutex.Lock()
-	switch req.Action {
-	case "pause":
-		state.AutoSwitchPaused = true
-		if state.CurrentServer() != "" {
-			state.LockedServer = state.CurrentServer()
-		}
-	case "resume":
-		state.AutoSwitchPaused = false
-		state.LockedServer = ""
-	default:
-		state.AutoSwitchMutex.Unlock()
+	if req.Action != "pause" && req.Action != "resume" {
 		writeJSONError(w, "Invalid action. Use 'pause' or 'resume'", http.StatusBadRequest)
 		return
 	}
-	paused := state.AutoSwitchPaused
-	ps := types.PersistedState{
-		AutoSwitchPaused: state.AutoSwitchPaused,
-		LockedServer:     state.LockedServer,
-	}
-	state.AutoSwitchMutex.Unlock()
-
-	if err := types.SavePersistedState(common.BasePath, ps); err != nil {
+	paused := req.Action == "pause"
+	if err := state.UpdateSettings(common.BasePath, func(ps *types.PersistedState) error {
+		ps.AutoSwitchPaused = paused
+		if !paused {
+			ps.LockedServer = ""
+		} else if current := state.CurrentServer(); current != "" {
+			ps.LockedServer = current
+		}
+		return nil
+	}); err != nil {
 		log.DebugF("Save persisted state error: %v\n", err)
+		writeJSONError(w, "保存设置失败，请重试", http.StatusInternalServerError)
+		return
 	}
 
 	writeJSONSuccess(w, map[string]interface{}{
 		"message": "Auto switch " + req.Action + "d",
 		"paused":  paused,
 	})
+}
+
+func handleNodePolicy(state *types.GlobalState, w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	var req struct {
+		ID             string `json:"id"`
+		Enabled        *bool  `json:"enabled"`
+		DefaultEnabled *bool  `json:"default_enabled"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil ||
+		(req.DefaultEnabled == nil && (req.ID == "" || req.Enabled == nil)) ||
+		(req.DefaultEnabled != nil && (req.ID != "" || req.Enabled != nil)) {
+		writeJSONError(w, "无效的入口设置", http.StatusBadRequest)
+		return
+	}
+	missing := errors.New("入口已变更，请刷新节点列表")
+	last := errors.New("请至少保留一个自动切换入口，或在概览中暂停自动切换")
+	err := state.UpdateSettings(common.BasePath, func(ps *types.PersistedState) error {
+		_, servers := state.Servers()
+		if req.DefaultEnabled != nil {
+			// Changing the default must leave every visible checkbox intact.
+			old := ps.NodePolicy
+			if *req.DefaultEnabled != !old.ManualByDefault {
+				ps.NodePolicy = types.NodePolicy{ManualByDefault: !*req.DefaultEnabled}
+				for _, raw := range servers {
+					id := redact.ServerID(raw)
+					ps.NodePolicy.Set(id, old.Enabled(id))
+				}
+			}
+			return nil
+		}
+		found, anyEnabled := false, false
+		for _, raw := range servers {
+			id := redact.ServerID(raw)
+			if id == req.ID {
+				found = true
+				ps.NodePolicy.Set(id, *req.Enabled)
+			}
+			anyEnabled = anyEnabled || ps.NodePolicy.Enabled(id)
+		}
+		if !found {
+			return missing
+		}
+		if !anyEnabled {
+			return last
+		}
+		return nil
+	})
+	switch err {
+	case missing, last:
+		writeJSONError(w, err.Error(), http.StatusConflict)
+	case nil:
+		writeJSONSuccess(w, nil)
+	default:
+		log.DebugF("Save node policy error: %v\n", err)
+		writeJSONError(w, "保存设置失败，请重试", http.StatusInternalServerError)
+	}
 }
 
 // handleUpdateAPI 触发更新检查

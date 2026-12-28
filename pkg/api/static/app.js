@@ -4,7 +4,8 @@ const $ = id => document.getElementById(id);
 const pages = {'/': 'home', '/b': 'benchmark', '/s': 'nodes', '/p': 'ping'};
 const page = pages[location.pathname] || 'home';
 let statusData = {}, reports = {}, selectedTab, loading = false, testing = false;
-const statusLabels = {ok:'可用', timeout:'超时', failed:'失败', skipped:'未测试', interrupted:'提前结束', unresolved:'解析失败'};
+let savingNodes = false;
+const statusLabels = {ok:'可用', timeout:'超时', failed:'失败', skipped:'未测试', interrupted:'提前结束', unresolved:'解析失败', excluded:'未参与'};
 const families = {ipv4:'IPv4', ipv6:'IPv6', domain:'域名', unknown:'未识别'};
 
 function el(tag, className, text) {
@@ -93,6 +94,10 @@ function renderHome() {
     $('current-server').replaceChildren(nodeLabel(current));
     $('server-status-indicator').className = !d.current_server_id ? 'off' : d.error_count ? 'warning' : '';
     $('auto-switch-status').textContent = d.auto_switch_paused ? '已锁定 · 自动切换暂停' : '自动切换已开启';
+    if (current.auto_switch === false) $('auto-switch-status').textContent += ' · 当前入口仅手动';
+    if (d.available_servers?.length && !d.available_servers.some(n => n.auto_switch)) {
+        $('auto-switch-status').textContent += ' · 请在节点列表勾选入口';
+    }
     $('last-update').textContent = new Date().toLocaleTimeString('zh-CN',{hour12:false}) + ' 更新';
     $('error-count').textContent = d.error_count;
     $('error-count').style.color = d.error_count ? 'var(--bad)' : 'var(--accent)';
@@ -185,12 +190,55 @@ function table(headers, rows) {
     return t;
 }
 
+async function savePolicy(input, change) {
+    const focusID = input.id;
+    savingNodes = true;
+    for (const box of $('nodes').querySelectorAll('input')) box.disabled = true;
+    try {
+        await api('auto-switch/nodes',true,change);
+        if (change.id) serverByID(change.id).auto_switch = change.enabled;
+        else statusData.auto_switch_default = change.default_enabled;
+        toast('自动切换设置已保存');
+    } catch (err) {
+        toast(err.message);
+    } finally {
+        try {
+            statusData = await api('status');
+            $('connection-error').hidden = true;
+        } catch (_) { $('connection-error').hidden = false; }
+        savingNodes = false;
+        renderNodes();
+        $(focusID)?.focus({preventScroll:true});
+    }
+}
+
+function participation(node) {
+    const label = el('label','participation');
+    const input = el('input');
+    input.id = 'auto-' + node.id;
+    input.type = 'checkbox';
+    input.checked = node.auto_switch;
+    input.setAttribute('aria-label',node.name + ' 参与自动切换');
+    input.onchange = () => savePolicy(input, {id:node.id, enabled:input.checked});
+    label.append(input, node.auto_switch ? '参与' : '仅手动');
+    return label;
+}
+
 function renderNodes() {
     const list = statusData.available_servers || [];
     const counts = ['IPv4','IPv6','domain'].map(f => [f,list.filter(n => n.family === f).length]);
-    $('node-totals').textContent = [list.length + ' 个候选入口', ...counts.filter(a => a[1]).map(([f,n]) => (f==='domain'?'域名':f) + ' ' + n)].join(' · ');
-    const rows = list.map(n => [nodeLabel(n),selectButton(n)]);
-    $('node-list').replaceChildren(rows.length ? table(['节点入口','操作'],rows) : el('p','empty','暂无节点，请刷新订阅。'));
+    $('node-totals').textContent = [list.length + ' 个入口', ...counts.filter(a => a[1]).map(([f,n]) => (f==='domain'?'域名':f) + ' ' + n)].join(' · ');
+    const enabled = list.filter(n => n.auto_switch).length;
+    $('node-count').textContent = '自动切换 · ' + enabled + ' / ' + list.length + ' 参与';
+    $('node-default').checked = statusData.auto_switch_default;
+    $('node-default').disabled = false;
+    const warnings = [];
+    if (list.length && !enabled) warnings.push('没有可供自动切换的入口，请重新勾选。');
+    if (statusData.auto_switch_paused) warnings.push('自动切换已暂停，可在概览中恢复。');
+    else if (serverByID(statusData.current_server_id)?.auto_switch === false) warnings.push('当前连接保持不变，下次选优将尝试切换到勾选的入口。');
+    message('node-warning',warnings.join(' '));
+    const rows = list.map(n => [nodeLabel(n),participation(n),selectButton(n)]);
+    $('node-list').replaceChildren(rows.length ? table(['节点入口','自动切换','操作'],rows) : el('p','empty','暂无节点，请刷新订阅。'));
 }
 
 function ms(value) { return value < 0.1 ? '< 0.1 ms' : value.toFixed(1) + ' ms'; }
@@ -217,9 +265,21 @@ function byLatency(a,b) {
         (a.status==='ok' ? (a.elapsed_ms ?? a.ms) - (b.elapsed_ms ?? b.ms) : a.name.localeCompare(b.name));
 }
 
-function renderPing(rows) {
+function renderPing(report) {
+    $('ping-summary').hidden = !report;
+    if (!report) {
+        $('ping-list').replaceChildren(el('p','empty','暂无记录。点击「开始 Ping」查看各入口的平均延迟和应答数。'));
+        $('run-ping').textContent = '开始 Ping';
+        return;
+    }
+    const rows = report.rows;
+    $('ping-time').textContent = new Date(report.at).toLocaleString('zh-CN',{hour12:false});
     const max = rows.reduce((n,r) => Math.max(n,r.ms),1);
-    const body = rows.sort(byLatency).map(n => [nodeLabel(n,true),latency(n,max),n.sent ? n.received + ' / ' + n.sent : '—']);
+    const body = rows.sort(byLatency).map(n => {
+        const name = nodeLabel(n,true);
+        if (!serverByID(n.id)) name.append(el('span','tag','已移除'));
+        return [name,latency(n,max),n.sent ? n.received + ' / ' + n.sent : '—'];
+    });
     $('ping-list').replaceChildren(body.length ? table(['节点入口','平均延迟','应答 / 发送'],body) : el('p','empty','没有可测试的节点'));
     $('run-ping').textContent = '重新 Ping';
 }
@@ -244,15 +304,17 @@ function renderBenchmark() {
     }
     const rows = [...(report.rows || [])].sort(byLatency);
     const good = rows.filter(r => r.status === 'ok');
+    const eligible = rows.filter(r => !r.manual_only);
     const best = rows.find(r => r.id === report.best_id);
     const pick = rows.find(r => r.id === report.selected_id);
     const round = {startup:'启动选优',periodic:'定时选优',avoid:'避开当前',preview:'手动测试'};
     $('round-time').textContent = (round[report.mode] || '选优') + ' · ' + new Date(report.at).toLocaleString('zh-CN',{hour12:false});
     const top = el('div','row'), left = el('div');
-    left.append(el('p','', (manual ? '推荐入口' : '选优结果') + ' · ' + good.length + ' / ' + rows.length + ' 可用 · 用时 ' + (report.duration_ms / 1000).toFixed(1) + ' 秒'));
+    const pool = manual ? rows : eligible;
+    left.append(el('p','', (manual ? '推荐入口' : '选优结果') + ' · ' + good.length + ' / ' + pool.length + ' 可用 · 用时 ' + (report.duration_ms / 1000).toFixed(1) + ' 秒'));
     const title = el('h2');
     if (pick) title.append(nodeLabel(pick,true));
-    else title.textContent = '本轮没有可用入口';
+    else title.textContent = eligible.length ? '参与自动切换的入口均未通过测试' : '没有参与自动切换的入口';
     left.append(title);
     top.append(left);
     if (pick && pick.id !== statusData.current_server_id && serverByID(pick.id)) {
@@ -265,11 +327,13 @@ function renderBenchmark() {
     let reason = '';
     if (report.reason === 'threshold') reason = '推荐入口的改善未同时达到 20% 和 50 ms，保留原入口。';
     else if (report.reason === 'alternate') reason = '原入口不可用或已被避开，优先选择了同节点的另一地址族。';
-    else if (best && best.id !== good[0]?.id) reason = '选优会考虑历史避开次数和同节点的 IPv6 优先规则。';
+    else if (best && best.id !== good.find(n => !n.manual_only)?.id) reason = '选优会考虑历史避开次数和同节点的 IPv6 优先规则。';
+    if (rows.length !== eligible.length) reason += ' 推荐范围以测试时的勾选状态为准。';
     if (reason) summary.append(el('p','',reason));
     const max = good.reduce((n,r) => Math.max(n,r.elapsed_ms),1);
     const body = rows.map(n => {
         const name = nodeLabel(n,true);
+        if (n.manual_only) name.append(el('span','tag','仅手动'));
         if (n.id === report.best_id) name.append(el('span','tag current','推荐'));
         const cell = el('div');
         cell.append(name,el('span','mobile-avoid','避开 ' + n.avoidances + ' 次'));
@@ -282,9 +346,15 @@ async function refresh() {
     if (loading) return;
     loading = true;
     try {
-        statusData = await api('status');
+        const latestStatus = await api('status');
+        if (savingNodes) return;
+        statusData = latestStatus;
         if (page === 'home') renderHome();
         if (page === 'nodes') renderNodes();
+        if (page === 'ping' && !testing) {
+            const latest = await api('ping');
+            if (!testing) renderPing(latest);
+        }
         if (page === 'benchmark' && !testing) {
             const latest = await api('benchmark');
             if (!testing) { reports = latest; renderBenchmark(); }
@@ -341,13 +411,19 @@ action('naive-update-btn','更新中…',async () => {
     toast('开始更新 NaiveProxy');
     await refresh();
 });
+$('node-default').onchange = e => savePolicy(e.target,{default_enabled:e.target.checked});
 action('refresh-nodes','刷新中…',async () => {
     await api('subscription',true);
     await refresh();
     toast('订阅已更新');
 });
 action('run-ping','测试中…',async () => {
-    renderPing(await api('ping',true));
+    testing = true;
+    try {
+        const report = await api('ping?format=report',true);
+        if (report.rows.length) renderPing(report);
+        else toast('没有可测试的入口，请先刷新订阅');
+    } finally { testing = false; }
 });
 for (const key of ['preview','selection']) $(key).onclick = () => { selectedTab = key; renderBenchmark(); };
 action('run-benchmark','测试中…',async () => {

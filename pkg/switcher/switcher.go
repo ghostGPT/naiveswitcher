@@ -11,8 +11,8 @@ import (
 
 	"naiveswitcher/internal/config"
 	"naiveswitcher/internal/types"
-	"naiveswitcher/pkg/common"
 	"naiveswitcher/pkg/log"
+	"naiveswitcher/pkg/redact"
 	"naiveswitcher/pkg/subscription"
 )
 
@@ -110,13 +110,7 @@ func processRequest(state *types.GlobalState, cfg *config.Config, req types.Swit
 		return err
 	}
 	if req.Type == "avoid" {
-		state.AutoSwitchMutex.Lock()
-		state.LockedServer = state.CurrentServer()
-		ps := types.PersistedState{AutoSwitchPaused: state.AutoSwitchPaused, LockedServer: state.LockedServer}
-		state.AutoSwitchMutex.Unlock()
-		if err := types.SavePersistedState(common.BasePath, ps); err != nil {
-			log.DebugF("Save persisted state error: %v\n", err)
-		}
+		saveCurrent(state)
 	}
 	return nil
 }
@@ -201,15 +195,27 @@ func handleSwitch(state *types.GlobalState, cfg *config.Config, oldHostUrls []st
 	} else if deadServer != "" {
 		mode = "avoid"
 	}
-	newFastestUrl, err := subscription.Measure(ctx, &state.Probes, hostUrls, priority, deadServer, current, mode)
+	policy := state.Settings().NodePolicy
+	newFastestUrl, err := subscription.MeasureWithPolicy(ctx, &state.Probes, hostUrls, priority, deadServer, current, mode, policy)
 	state.ServerDownPriorityMutex.Lock()
 	state.ServerDownPriority = priority
 	state.ServerDownPriorityMutex.Unlock()
 	if err != nil {
 		log.DebugF("Error choosing fastest: %v\n", err)
+		// Keep the full pool editable even if the allowlist no longer
+		// matches the subscription or all eligible nodes failed at boot.
+		if errors.Is(err, subscription.ErrNoEligible) || state.CurrentServer() == "" {
+			state.SetServerPool(sources, hostUrls)
+		}
 		return oldHostUrls, err
 	}
 
+	// A user may have excluded the winner while its probe was running.
+	state.AutoSwitchMutex.RLock()
+	defer state.AutoSwitchMutex.RUnlock()
+	if !state.NodePolicy.Enabled(redact.ServerID(newFastestUrl)) {
+		return oldHostUrls, errors.New("选优期间入口已被移出自动切换，保留当前连接")
+	}
 	if state.CurrentServer() != newFastestUrl || !state.IsNaiveRunning() {
 		if err := RestartNaive(state, newFastestUrl); err != nil {
 			return oldHostUrls, err

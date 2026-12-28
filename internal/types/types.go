@@ -3,6 +3,7 @@ package types
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,8 +13,63 @@ import (
 )
 
 type PersistedState struct {
-	AutoSwitchPaused bool   `json:"auto_switch_paused"`
-	LockedServer     string `json:"locked_server"`
+	AutoSwitchPaused bool       `json:"auto_switch_paused"`
+	LockedServer     string     `json:"locked_server"`
+	NodePolicy       NodePolicy `json:"node_policy,omitzero"`
+}
+
+// NodePolicy applies to individual opaque entry IDs, including separate A
+// and AAAA pins. The zero value preserves the original all-enabled behavior.
+type NodePolicy struct {
+	ManualByDefault bool            `json:"manual_by_default,omitempty"`
+	Overrides       map[string]bool `json:"overrides,omitempty"`
+}
+
+func (p NodePolicy) Enabled(id string) bool {
+	if enabled, ok := p.Overrides[id]; ok {
+		return enabled
+	}
+	return !p.ManualByDefault
+}
+
+func (p *NodePolicy) Set(id string, enabled bool) {
+	if enabled == !p.ManualByDefault {
+		delete(p.Overrides, id)
+		return
+	}
+	if p.Overrides == nil {
+		p.Overrides = make(map[string]bool)
+	}
+	p.Overrides[id] = enabled
+}
+
+// Settings returns an immutable snapshot. Writers copy the overrides before
+// editing so neither status reads nor a probe round need to hold the lock.
+func (s *GlobalState) Settings() PersistedState {
+	s.AutoSwitchMutex.RLock()
+	defer s.AutoSwitchMutex.RUnlock()
+	return s.settingsLocked()
+}
+
+func (s *GlobalState) settingsLocked() PersistedState {
+	return PersistedState{AutoSwitchPaused: s.AutoSwitchPaused, LockedServer: s.LockedServer, NodePolicy: s.NodePolicy}
+}
+
+// UpdateSettings serializes the entire read-modify-rename, including changes
+// to the locked server, so concurrent saves cannot undo a node preference.
+func (s *GlobalState) UpdateSettings(base string, edit func(*PersistedState) error) error {
+	s.AutoSwitchMutex.Lock()
+	defer s.AutoSwitchMutex.Unlock()
+	next := s.settingsLocked()
+	next.NodePolicy.Overrides = maps.Clone(next.NodePolicy.Overrides)
+	if err := edit(&next); err != nil {
+		return err
+	}
+	if err := SavePersistedState(base, next); err != nil {
+		return err
+	}
+	s.AutoSwitchPaused, s.LockedServer, s.NodePolicy = next.AutoSwitchPaused, next.LockedServer, next.NodePolicy
+	return nil
 }
 
 const persistedStateFile = "switcher_state.json"
@@ -48,7 +104,11 @@ func SavePersistedState(basePath string, ps PersistedState) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // SwitchRequest 定义切换请求的类型
@@ -78,6 +138,7 @@ type GlobalState struct {
 	ServerDownPriority      map[string]int
 	ServerDownPriorityMutex sync.RWMutex // 保护ServerDownPriority的并发访问
 	AutoSwitchPaused        bool
+	NodePolicy              NodePolicy
 	AutoSwitchMutex         sync.RWMutex
 	LockedServer            string
 	AppContext              context.Context // 应用程序上下文，用于控制进程启动

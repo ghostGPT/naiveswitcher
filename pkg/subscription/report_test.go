@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -119,5 +120,68 @@ func TestStartupReportLabelsEarlyExit(t *testing.T) {
 	}
 	if counts["ok"] != 3 || counts["skipped"]+counts["interrupted"] != 7 {
 		t.Fatalf("early exit mislabeled: %v", counts)
+	}
+}
+
+func TestNodePolicyAppliesBeforeProbingAndRanking(t *testing.T) {
+	for _, mode := range []string{"startup", "periodic", "avoid", "preview"} {
+		t.Run(mode, func(t *testing.T) {
+			var policy types.NodePolicy
+			policy.Set(redact.ServerID(dualV6), false)
+			var book types.ProbeBook
+			var v6Calls atomic.Int32
+			stubProbe(t, func(u *url.URL) error {
+				if u.String() == dualV6 {
+					v6Calls.Add(1)
+				}
+				return nil
+			})
+			var current, dead string
+			switch mode {
+			case "periodic":
+				current = dualV6
+			case "avoid":
+				dead = dualV4 // Even the preferred sibling must be excluded.
+			}
+			priority := map[string]int{"[2001:db8::1]:8443?peer=hk.node.test": 2, "192.0.2.1:8443?peer=hk.node.test": 4}
+			got, err := MeasureWithPolicy(t.Context(), &book, []string{dualV4, dualV6}, priority, dead, current, mode, policy)
+			if err != nil || got != dualV4 {
+				t.Fatalf("winner=%q err=%v", got, err)
+			}
+			h := book.Snapshot()
+			report, status, calls := h.Selection, "excluded", int32(0)
+			if mode == "preview" {
+				report, status, calls = h.Preview, "ok", 1
+			}
+			if v6Calls.Load() != calls || len(report.Rows) != 2 || !report.Rows[1].ManualOnly || report.Rows[1].Status != status || report.BestID != redact.ServerID(dualV4) || report.SelectedID != report.BestID {
+				t.Fatalf("v6 calls=%d, report=%+v", v6Calls.Load(), report)
+			}
+			if len(priority) != 2 {
+				t.Fatal("exclusion erased historical failures")
+			}
+		})
+	}
+}
+
+func TestNoEligibleResultNeverFallsBackToManualOnly(t *testing.T) {
+	var book types.ProbeBook
+	policy := types.NodePolicy{ManualByDefault: true}
+	stubProbe(t, func(u *url.URL) error {
+		if u.String() == dualV4 {
+			return errors.New("offline")
+		}
+		return nil
+	})
+	if got, err := MeasureWithPolicy(t.Context(), &book, []string{dualV6}, nil, "", "", "startup", policy); got != "" || !errors.Is(err, ErrNoEligible) {
+		t.Fatalf("empty allowlist got %q, %v", got, err)
+	}
+	policy.Set(redact.ServerID(dualV4), true)
+	for _, mode := range []string{"periodic", "preview"} {
+		if got, err := MeasureWithPolicy(t.Context(), &book, []string{dualV4, dualV6}, nil, "", dualV6, mode, policy); got != "" || err == nil {
+			t.Fatalf("eligible node offline: %q, %v", got, err)
+		}
+	}
+	if book.Snapshot().Preview.BestID != "" || book.Snapshot().Selection.SelectedID != "" {
+		t.Fatal("recommended excluded entry")
 	}
 }

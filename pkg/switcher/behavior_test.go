@@ -3,6 +3,7 @@ package switcher
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"naiveswitcher/internal/config"
 	"naiveswitcher/internal/types"
 	"naiveswitcher/pkg/common"
+	"naiveswitcher/pkg/redact"
 	"naiveswitcher/pkg/subscription"
 )
 
@@ -137,5 +139,37 @@ func TestStatusCanReadPriorityDuringProbe(t *testing.T) {
 	_, _ = HandleSwitch(state, &config.Config{}, []string{node}, node)
 	if state.ServerDownPriority["127.0.0.1:8100"] != 1 {
 		t.Fatal(state.ServerDownPriority)
+	}
+}
+
+func TestEmptyAllowlistKeepsFullPoolForManualSelection(t *testing.T) {
+	state := &types.GlobalState{NodePolicy: types.NodePolicy{ManualByDefault: true}}
+	nodes := []string{"https://192.0.2.1:443", "https://[2001:db8::1]:443"}
+	_, err := HandleSwitch(state, &config.Config{}, nodes, "")
+	if !errors.Is(err, subscription.ErrNoEligible) || state.CurrentServer() != "" || !state.HasServer(nodes[0]) || !state.HasServer(nodes[1]) {
+		t.Fatalf("lost manual entries at startup: %v", err)
+	}
+}
+
+func TestPolicyChangedDuringProbeCannotSelectExcludedWinner(t *testing.T) {
+	const active = "https://192.0.2.1:443"
+	const winner = "https://192.0.2.2:443"
+	state := &types.GlobalState{AppContext: t.Context(), NaiveCmd: &exec.Cmd{}}
+	state.SetCurrentServer(active)
+	before := subscription.ProbeNode
+	defer func() { subscription.ProbeNode = before }()
+	base := t.TempDir()
+	subscription.ProbeNode = func(_ context.Context, u *url.URL) error {
+		if u.String() == active {
+			return errors.New("unreachable")
+		}
+		return state.UpdateSettings(base, func(ps *types.PersistedState) error {
+			ps.NodePolicy.Set(redact.ServerID(winner), false)
+			return nil
+		})
+	}
+	_, err := handleSwitch(state, &config.Config{}, []string{active, winner}, "", true)
+	if err == nil || state.CurrentServer() != active || !state.IsNaiveRunning() || state.Settings().NodePolicy.Enabled(redact.ServerID(winner)) {
+		t.Fatalf("stale result replaced active server: %v", err)
 	}
 }

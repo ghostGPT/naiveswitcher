@@ -168,12 +168,18 @@ const (
 // FastestContext probes the current node first on periodic checks. Recovery
 // can finish as soon as three healthy candidates have responded.
 func FastestContext(parent context.Context, hostUrls []string, serverPriority map[string]int, deadServer, current string) (string, error) {
-	return runProbes(parent, hostUrls, serverPriority, deadServer, current, nil)
+	return runProbes(parent, hostUrls, serverPriority, deadServer, current, nil, types.NodePolicy{})
 }
 
 // Measure shares the production probe queue and ranking. Preview mode
 // traverses the whole pool within the round budget and never changes state.
 func Measure(parent context.Context, book *types.ProbeBook, hosts []string, priority map[string]int, dead, current, mode string) (string, error) {
+	return MeasureWithPolicy(parent, book, hosts, priority, dead, current, mode, types.NodePolicy{})
+}
+
+// MeasureWithPolicy excludes manual-only entries from automatic rounds.
+// Preview still measures them for comparison, but ranks eligible entries only.
+func MeasureWithPolicy(parent context.Context, book *types.ProbeBook, hosts []string, priority map[string]int, dead, current, mode string, policy types.NodePolicy) (string, error) {
 	ctx, finish := book.Begin(parent, mode)
 	if finish == nil {
 		if parent.Err() != nil {
@@ -186,12 +192,13 @@ func Measure(parent context.Context, book *types.ProbeBook, hosts []string, prio
 		report.DurationMS = time.Since(report.At).Milliseconds()
 		finish(report)
 	}()
-	return runProbes(ctx, hosts, priority, dead, current, report)
+	return runProbes(ctx, hosts, priority, dead, current, report, policy)
 }
 
 var ErrProbeBusy = errors.New("probe already in progress")
+var ErrNoEligible = errors.New("没有参与自动切换的入口，请在节点列表中勾选")
 
-func runProbes(parent context.Context, hostUrls []string, serverPriority map[string]int, deadServer, current string, report *types.ProbeReport) (string, error) {
+func runProbes(parent context.Context, hostUrls []string, serverPriority map[string]int, deadServer, current string, report *types.ProbeReport, policy types.NodePolicy) (string, error) {
 	preview := report != nil && report.Mode == "preview"
 	ctx, cancel := context.WithTimeout(parent, roundTimeout)
 	deadline, _ := ctx.Deadline()
@@ -201,6 +208,9 @@ func runProbes(parent context.Context, hostUrls []string, serverPriority map[str
 	seen := make(map[string]bool)
 	hosts := make(map[string]bool)
 	var nodes []*candidate
+	if report != nil {
+		report.Rows = make([]types.ProbeRow, 0, len(hostUrls))
+	}
 	for _, raw := range hostUrls {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -214,19 +224,33 @@ func runProbes(parent context.Context, hostUrls []string, serverPriority map[str
 		}
 		seen[raw] = true
 		hosts[c.key] = true
-		nodes = append(nodes, c)
-	}
-	if len(nodes) == 0 {
-		return "", errors.New("no hosts")
-	}
-	if report != nil {
-		report.Rows = make([]types.ProbeRow, len(nodes))
-		for i, c := range nodes {
-			c.row = &report.Rows[i]
-			*c.row = types.ProbeRow{ID: redact.ServerID(c.raw), Name: redact.Server(c.raw), Family: redact.Family(c.raw), Avoidances: serverPriority[c.key], Status: "skipped"}
+		id := redact.ServerID(raw)
+		manualOnly := !policy.Enabled(id)
+		if report != nil {
+			status := "skipped"
+			if manualOnly && !preview {
+				status = "excluded"
+			}
+			report.Rows = append(report.Rows, types.ProbeRow{
+				ID: id, Name: redact.Server(raw), Family: redact.Family(raw),
+				Avoidances: serverPriority[c.key], Status: status, ManualOnly: manualOnly,
+			})
+			c.row = &report.Rows[len(report.Rows)-1]
+		}
+		if !manualOnly || preview {
+			nodes = append(nodes, c)
 		}
 	}
+	if len(seen) == 0 {
+		return "", errors.New("no hosts")
+	}
+	if len(nodes) == 0 {
+		return "", ErrNoEligible
+	}
 	active, failed := parseCandidate(current), parseCandidate(deadServer)
+	if !preview && current != "" && !policy.Enabled(redact.ServerID(current)) {
+		active = nil
+	}
 	orderProbes(nodes, active, failed)
 	results := make(chan probeResult, maxConcurrentProbes)
 	probe := ProbeNode
@@ -283,6 +307,10 @@ func runProbes(parent context.Context, hostUrls []string, serverPriority map[str
 		}
 		if res.err != nil {
 			log.DebugF("check activity failed, host: %s, error: %v\n", redact.Server(res.raw), res.err)
+			continue
+		}
+		// A preview measures manual-only entries but never recommends them.
+		if res.row != nil && res.row.ManualOnly {
 			continue
 		}
 		successes = append(successes, res)

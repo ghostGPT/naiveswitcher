@@ -1,6 +1,9 @@
 package types
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestServersReturnsIndependentSnapshot(t *testing.T) {
 	state := &GlobalState{}
@@ -17,6 +20,7 @@ func TestServersReturnsIndependentSnapshot(t *testing.T) {
 func TestSaveLoadPersistedState(t *testing.T) {
 	base := t.TempDir()
 	expected := PersistedState{AutoSwitchPaused: true, LockedServer: "https://u:p@example.com:443"}
+	expected.NodePolicy.Set("v6", false)
 	if err := SavePersistedState(base, expected); err != nil {
 		t.Fatalf("SavePersistedState error: %v", err)
 	}
@@ -24,7 +28,7 @@ func TestSaveLoadPersistedState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPersistedState error: %v", err)
 	}
-	if got != expected {
+	if !reflect.DeepEqual(got, expected) {
 		t.Fatalf("unexpected state: %+v", got)
 	}
 }
@@ -35,7 +39,7 @@ func TestLoadPersistedStateMissingFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPersistedState error: %v", err)
 	}
-	if got != (PersistedState{}) {
+	if !reflect.DeepEqual(got, PersistedState{}) {
 		t.Fatalf("unexpected state: %+v", got)
 	}
 }

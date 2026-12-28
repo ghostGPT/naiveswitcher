@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	proping "github.com/prometheus-community/pro-bing"
@@ -44,7 +45,7 @@ func handleBenchmark(state *types.GlobalState, w http.ResponseWriter, r *http.Re
 			stop := context.AfterFunc(state.AppContext, cancel)
 			defer stop()
 		}
-		_, err := subscription.Measure(ctx, &state.Probes, servers, priority, "", current, "preview")
+		_, err := subscription.MeasureWithPolicy(ctx, &state.Probes, servers, priority, "", current, "preview", state.Settings().NodePolicy)
 		switch {
 		case errors.Is(err, subscription.ErrProbeBusy):
 			writeJSONError(w, "已有测试正在进行", http.StatusConflict)
@@ -92,6 +93,46 @@ type pingStats struct {
 type pingRow struct {
 	serverView
 	pingStats
+}
+
+type pingReport struct {
+	At   time.Time `json:"at"`
+	Rows []pingRow `json:"rows"`
+}
+
+// Both the text export and the console publish to the same in-memory slot.
+// Readers see the previous complete round until the replacement is ready.
+type pingHistory struct {
+	last atomic.Pointer[pingReport]
+}
+
+func (p *pingHistory) run(ctx context.Context, state *types.GlobalState) *pingReport {
+	rows := pingNodes(ctx, state)
+	report := &pingReport{At: time.Now(), Rows: rows}
+	if ctx.Err() == nil && len(rows) != 0 {
+		p.last.Store(report)
+	}
+	return report
+}
+
+func (p *pingHistory) serveAPI(state *types.GlobalState, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	switch r.Method {
+	case http.MethodGet:
+		writeJSONSuccess(w, p.last.Load())
+	case http.MethodPost:
+		if !requireJSON(w, r) {
+			return
+		}
+		report := p.run(r.Context(), state)
+		if r.URL.Query().Get("format") == "report" {
+			writeJSONSuccess(w, report)
+		} else {
+			writeJSONSuccess(w, report.Rows)
+		}
+	default:
+		writeJSONError(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func pingNodes(parent context.Context, state *types.GlobalState) []pingRow {
@@ -161,8 +202,8 @@ ping:
 	return rows
 }
 
-func handlePing(state *types.GlobalState, w http.ResponseWriter, r *http.Request) {
-	for _, row := range pingNodes(r.Context(), state) {
+func (p *pingHistory) serveText(state *types.GlobalState, w http.ResponseWriter, r *http.Request) {
+	for _, row := range p.run(r.Context(), state).Rows {
 		if row.Status == "ok" {
 			fmt.Fprintf(w, "%s, avg: %v, err: <nil>\n", row.Name, time.Duration(row.MS*float64(time.Millisecond)))
 		} else {

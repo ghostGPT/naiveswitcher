@@ -86,6 +86,17 @@ dt{color:var(--dim)}dd{text-align:right;overflow-wrap:anywhere}
 #result-summary h2{font-size:18px;margin-top:4px}
 #result-summary p{margin-top:8px}
 .policy{padding-block:16px}
+.policy-top{flex-wrap:wrap;margin-bottom:5px}
+.participation{display:inline-flex;align-items:center;gap:7px;min-height:32px;cursor:pointer;white-space:nowrap;font-size:13px}
+.participation input{margin:0;width:17px;height:17px;accent-color:var(--accent);cursor:pointer}
+.participation:has(:disabled){opacity:.6;cursor:wait}
+#node-list,#node-warning{margin-top:10px}
+#node-list .node{max-width:none}
+#node-list .participation{min-width:65px;color:var(--dim)}
+#node-list .participation:has(:checked){color:var(--accent)}
+#node-list td:nth-child(2),#node-list th:nth-child(2){text-align:left;width:19%}
+#node-list td:last-child{width:12%}
+#ping-summary{flex-wrap:wrap;margin-bottom:6px}
 .foot{flex-wrap:wrap}
 .good{color:var(--accent)}.bad,#connection-error{color:var(--bad)}.warn{color:var(--amber)}
 #connection-error,.notice{padding:10px 14px;margin-bottom:16px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
@@ -112,6 +123,7 @@ pre{background:var(--bg);padding:14px;font:12px/1.65 var(--mono);white-space:pre
     .track{display:none}.rtt{font-size:11px}
     .results .tag{padding:1px 5px}.results .node{max-width:245px}
     .results button{font-size:12px;min-height:34px;padding:4px 8px}
+    .participation{font-size:12px;gap:5px}
     .switch-line label{display:none}.summary{gap:4px}.note{line-height:1.6}
     .history .empty{padding:24px 0}
 }

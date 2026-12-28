@@ -25,6 +25,7 @@ type ProbeRow struct {
 	Status     string  `json:"status"`
 	ElapsedMS  float64 `json:"elapsed_ms"`
 	Avoidances int     `json:"avoidances"`
+	ManualOnly bool    `json:"manual_only,omitempty"`
 }
 
 type ProbeHistory struct {

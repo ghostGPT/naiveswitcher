@@ -114,8 +114,15 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
 
 - [概览](http://localhost:1081/) 显示当前入口、运行状态、历史避开次数和目标地址族。首页的「避开当前」会增加一次避开记录。要比较节点，可先打开最佳测试。
 - [最佳测试](http://localhost:1081/b) 分别保留本次运行中最近一次实际选优和手动测试。打开页面只读取结果。点击「测试全部节点」使用当前节点池和正常测速逻辑，在 20 秒预算内尽量遍历全部入口，不刷新订阅、不切换、不增加避开次数。实际选优会优先于手动测试。确认切换后才会应用手动选择。
-- [Ping](http://localhost:1081/p) 显示各入口的平均延迟和应答数。ICMP 延迟不参与最佳选优。
-- [节点列表](http://localhost:1081/s) 显示脱敏名称、入口地址族和短编号，支持手动刷新订阅和切换。非浏览器请求及 `?format=text` 保留原有的 `/s` 刷新并导出 IP、`/p` 执行 Ping 的纯文本行为。IP 清单包含完整节点地址，请只在可信网络内使用。
+- [Ping](http://localhost:1081/p) 显示本次运行中最近一轮的完成时间、平均延迟和应答数。打开页面只读取记录，点击按钮才会重新测试。各浏览器共享结果，服务重启后清空。ICMP 延迟不参与最佳选优。
+- [节点列表](http://localhost:1081/s) 显示脱敏名称、入口地址族和短编号，支持设置自动切换范围、手动刷新订阅和切换。非浏览器请求及 `?format=text` 保留原有的 `/s` 刷新并导出 IP、`/p` 执行 Ping 的纯文本行为。IP 清单包含完整节点地址，请只在可信网络内使用。
+
+#### 选择参与自动切换的入口
+
+- 在节点列表的「自动切换」列逐个勾选。默认全部参与。同一节点的 IPv4、IPv6 和多个 IP 可分别设置。更改会自动保存到 `switcher_state.json`，刷新订阅或重启后按入口 ID 恢复。
+- 保持「新入口默认参与」开启可排除个别入口。关闭它可限定为白名单，已有勾选保持不变，新增入口需手动勾选。节点 IP、端口或账号等变化导致 ID 改变时，按新入口处理。
+- 保存设置不会中断当前连接。启动选优、定时选优、故障切换和「避开当前」只测试和选择已勾选的入口。手动指定、原进程恢复和暂停状态下的锁定启动不受限制。「测试全部节点」仍测试所有入口，只推荐已勾选的入口。
+- 至少保留一个勾选项。如需停用自动切换，请在概览中暂停。订阅变化后如果没有匹配的入口，程序保留现有连接，不会自动选用未勾选的入口。可在节点列表重新勾选或手动切换。
 
 入口地址族指连接代理节点使用的 IP。目标分类直接读取 SOCKS 请求的地址类型，不增加 DNS 查询，也不记录访问的域名或 IP。TCP 在连接结束时累计，UDP 每个新流累计一次，均随代理进程重启清零。域名请求无法从本地推断出口实际使用的地址族。连接本地代理失败等尚未读到目标的情况归入未识别。确认错误和待确认按各自的 30 秒窗口统计，切换阈值仍按当前入口的总错误数判断。
 
@@ -151,7 +158,8 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
   "naive_version": "v131.0.6778.86-1",
   "switcher_version": "888.888.888",
   "auto_switch_paused": false,
-  "available_servers": [{"id": "3f9a0c1d2e4b", "name": "gia.e***.com"}],
+  "auto_switch_default": true,
+  "available_servers": [{"id": "3f9a0c1d2e4b", "name": "gia.e***.com", "family": "domain", "auto_switch": true}],
   "uptime": "1h 23m 45s",
   "start_time": 1234567890
 }
@@ -159,7 +167,11 @@ go test ./pkg/proxy -run '^$' -bench BenchmarkUDPOverNaive -benchmem
 
 **GET** `/api/benchmark` 读取手动测试和实际选优快照。**POST** `/api/benchmark` 进行一次手动测试并返回快照，同时只能运行一轮。结果包括入口、耗时、状态、避开次数、推荐入口及策略实际选取的入口。提前结束和未测试的入口单独标记。
 
-**POST** `/api/ping` 执行入口 Ping。**POST** `/api/subscription` 刷新订阅和节点池。
+**GET** `/api/ping` 读取上次 Ping 的 `at` 和 `rows`，无记录时返回 `null`。**POST** `/api/ping` 执行入口 Ping 并返回原有的结果数组，附加 `?format=report` 可同时获取完成时间。纯文本 Ping 也会更新记录。空节点列表和中途取消的测试不会覆盖上次结果。
+
+**POST** `/api/subscription` 刷新订阅和节点池。
+
+**POST** `/api/auto-switch/nodes` 提交 `{"id":"3f9a0c1d2e4b","enabled":false}` 可将指定入口设为仅手动，`true` 恢复参与。单独提交 `{"default_enabled":false}` 可关闭新入口默认参与。
 
 **POST** `/api/switch` - 切换服务器
 ```json

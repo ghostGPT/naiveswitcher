@@ -113,16 +113,15 @@ func ProcessSelectRequest(state *types.GlobalState, req types.SwitchRequest) err
 		return err
 	}
 
-	state.AutoSwitchMutex.Lock()
-	state.LockedServer = state.CurrentServer()
-	ps := types.PersistedState{
-		AutoSwitchPaused: state.AutoSwitchPaused,
-		LockedServer:     state.LockedServer,
-	}
-	state.AutoSwitchMutex.Unlock()
-	if err := types.SavePersistedState(common.BasePath, ps); err != nil {
+	saveCurrent(state)
+	return nil
+}
+
+func saveCurrent(state *types.GlobalState) {
+	if err := state.UpdateSettings(common.BasePath, func(ps *types.PersistedState) error {
+		ps.LockedServer = state.CurrentServer()
+		return nil
+	}); err != nil {
 		log.DebugF("Save persisted state error: %v\n", err)
 	}
-
-	return nil
 }
