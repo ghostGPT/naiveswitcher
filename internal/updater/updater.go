@@ -12,6 +12,7 @@ import (
 
 	"naiveswitcher/internal/config"
 	"naiveswitcher/internal/types"
+	"naiveswitcher/pkg/github"
 	"naiveswitcher/pkg/log"
 )
 
@@ -79,7 +80,12 @@ func newerVersion(current, latest string) bool {
 }
 
 func updateSelf(ctx context.Context, cfg *config.Config) (bool, error) {
-	options := selfupdate.Config{UniversalArch: "all"}
+	slug := selfupdate.ParseSlug(cfg.UpdateRepo)
+	source, err := github.NewReleaseSource(slug)
+	if err != nil {
+		return false, err
+	}
+	options := selfupdate.Config{UniversalArch: "all", Source: source}
 	if strings.EqualFold(cfg.UpdateRepo, "ghostGPT/naiveswitcher") {
 		options.Validator = &selfupdate.ChecksumValidator{UniqueFilename: "checksums.txt"}
 	}
@@ -87,7 +93,7 @@ func updateSelf(ctx context.Context, cfg *config.Config) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	latest, found, err := up.DetectLatest(ctx, selfupdate.ParseSlug(cfg.UpdateRepo))
+	latest, found, err := up.DetectLatest(ctx, slug)
 	if err != nil || !found {
 		return false, err
 	}

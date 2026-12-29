@@ -79,6 +79,9 @@ func TestGitHubDownloadAssetReplacesExistingBinary(t *testing.T) {
 
 func TestLatestNaiveReleaseIsReportedNotInstalled(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if values := r.Header.Values("X-GitHub-Api-Version"); len(values) != 1 || values[0] != "2026-03-10" {
+			t.Errorf("API version = %v", values)
+		}
 		if r.URL.Path != "/repos/klzgrad/naiveproxy/releases/latest" {
 			http.NotFound(w, r)
 			return
@@ -91,8 +94,7 @@ func TestLatestNaiveReleaseIsReportedNotInstalled(t *testing.T) {
 	defer server.Close()
 	previous := newClient
 	newClient = func() (*gh.Client, error) {
-		base := server.URL + "/"
-		return gh.NewClient(gh.WithURLs(&base, nil))
+		return newAPIClient(server.URL+"/", "")
 	}
 	defer func() { newClient = previous }()
 

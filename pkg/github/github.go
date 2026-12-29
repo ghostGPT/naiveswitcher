@@ -21,7 +21,7 @@ import (
 )
 
 // newClient is replaceable so tests can serve releases locally.
-var newClient = func() (*github.Client, error) { return github.NewClient() }
+var newClient = func() (*github.Client, error) { return newAPIClient("", "") }
 
 // NaiveRelease is a newer naiveproxy release than the local binary.
 type NaiveRelease struct {
